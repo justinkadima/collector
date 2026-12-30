@@ -23,6 +23,11 @@ you delete the app, your notes are still there, unchanged.
 - **The index is disposable.** Search lives in SQLite under `.collector/`;
   delete that folder and it is rebuilt by walking yours.
 
+## Road to 1.0
+
+The development [Kanban and release gates](roadmap/README.md) are ordinary
+Markdown files; open the roadmap folder in Collector to view the board.
+
 ## Run it
 
 If you would rather not have Go installed, [the latest
