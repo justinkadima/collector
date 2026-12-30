@@ -18,7 +18,7 @@ import { initEvents, askEvent, insertBlock, editTitle } from "./events.js";
 import { initCalendar, toggleCalendar, refreshCalendar } from "./calendar.js";
 import { autoResize, caretCoords } from "./editor.js";
 import { BodyHistory, typingGroup } from "./history.js";
-import { LinkResolver, resolveRelative } from "./links.js";
+import { LinkResolver, resolveRelative, encodeLocalPath } from "./links.js";
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -2127,16 +2127,17 @@ const safeAlt = (s) => String(s || "file").replace(/[[\]()]/g, "").trim() || "fi
 // the renderer, and the path stays relative so the vault survives a move.
 function mediaMarkdown(a) {
   const alt = safeAlt(a.name.replace(/\.[^.]+$/, ""));
-  return `![${alt}](${encodeURI(a.href)})`;
+  return `![${alt}](${encodeLocalPath(a.href)})`;
 }
 
 async function attachFile(kind, target = caretTarget()) {
   if (!state.page || state.page.type === "database") return;
-  const page = state.page.path;
+  const page = state.page.path, epoch = state.pageEpoch, workspace = state.workspace;
   try {
     const res = await api("/api/attach", { method: "POST", body: { page, kind } });
-    if (res.cancelled) {
-      markDirtyAndSave();
+    if (res.cancelled) return;
+    if (state.workspaceSwitching || state.workspace !== workspace || !sameSession(epoch, page)) {
+      toast("Attachment saved to the original workspace; not inserted into another page");
       return;
     }
     insertBlockAt(target, mediaMarkdown(res.attachment));
@@ -2222,8 +2223,12 @@ async function addBookmark(target = caretTarget()) {
 // Dropping files from Finder onto a page uploads them into attachments/ and
 // writes the markdown line.
 async function dropFiles(files, target) {
+  const page = state.page?.path, epoch = state.pageEpoch, workspace = state.workspace;
+  const current = () => !state.workspaceSwitching && state.workspace === workspace && sameSession(epoch, page);
+  if (!page || state.page.type === "database") return;
   for (const file of files) {
-    const qs = new URLSearchParams({ name: file.name, page: state.page?.path || "" });
+    if (!current()) break;
+    const qs = new URLSearchParams({ name: file.name, page });
     try {
       const res = await fetch(`/api/upload?${qs}`, {
         method: "POST",
@@ -2232,6 +2237,10 @@ async function dropFiles(files, target) {
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.message || "upload failed");
+      if (!current()) {
+        toast("Attachment saved to the original workspace; not inserted into another page");
+        break;
+      }
       insertBlockAt(target, mediaMarkdown(data.attachment));
       toast(`Added ${data.attachment.name}`);
     } catch (err) {
@@ -2244,21 +2253,37 @@ async function dropFiles(files, target) {
 
 // The renderer normally points media at /files?…; an export has to carry its
 // own bytes, so it hands the server vault-relative paths to inline instead.
-function exportCtx() {
-  const source = state.page?.path || "";
+function exportCtx(source) {
   return {
     wikiStatus: (t) => state.linkResolver.wiki(t).status,
     relativeStatus: (raw) => state.linkResolver.markdown(resolveRelative(source, raw)).status,
     fileUrl: (raw) => {
       const rel = resolveRelative(source, raw);
-      return rel ? "collector-asset:" + rel.split("/").map(encodeURIComponent).join("/") : "";
+      return rel ? "collector-asset:" + encodeLocalPath(rel) : "";
     },
   };
 }
 
-async function exportPage(format) {
-  const p = state.page;
-  if (!p) return;
+async function exportPage(format, path = state.page?.path) {
+  if (!path || state.workspaceSwitching) return;
+  const workspace = state.workspace;
+  // Markdown exports copy disk bytes. Never silently export a stale version
+  // of the current note or accidentally export the selected note for another
+  // tree row.
+  let p;
+  try {
+    if (state.page?.path === path) {
+      const epoch = state.pageEpoch;
+      if (!(await flushPendingSave()) || !sameSession(epoch, path)) return;
+      p = state.page;
+    } else {
+      p = (await api("/api/page?path=" + encodeURIComponent(path))).page;
+    }
+  } catch (err) {
+    toast(err.message || "Export failed", "error");
+    return;
+  }
+  if (!p || state.workspaceSwitching || state.workspace !== workspace) return;
   if (p.type === "database") {
     toast("Databases export as markdown only for now");
     if (format !== "md") return;
@@ -2273,7 +2298,7 @@ async function exportPage(format) {
     created: p.created || 0,
     updated: p.updated || 0,
   };
-  if (format !== "md") payload.html = renderMarkdown(p.body || "", exportCtx());
+  if (format !== "md") payload.html = renderMarkdown(p.body || "", exportCtx(p.path));
   try {
     const res = await api("/api/export", { method: "POST", body: payload });
     if (res.cancelled) return;
@@ -2793,9 +2818,9 @@ function openPageMenu(x, y, path, isDir = false) {
       "-",
       { label: "Open", icon: "file", action: () => openPage(path) },
       "-",
-      { label: "Export as PDF…", icon: "download", action: () => exportPage("pdf") },
-      { label: "Export as HTML…", icon: "download", action: () => exportPage("html") },
-      { label: "Export as Markdown…", icon: "download", action: () => exportPage("md") },
+      { label: "Export as PDF…", icon: "download", action: () => exportPage("pdf", path) },
+      { label: "Export as HTML…", icon: "download", action: () => exportPage("html", path) },
+      { label: "Export as Markdown…", icon: "download", action: () => exportPage("md", path) },
       "-",
       { label: "Reveal in Finder", icon: "folder-open", action: () => reveal(path) },
       "-",

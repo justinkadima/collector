@@ -179,3 +179,9 @@ export function inlineLinks(text) {
   }
   return out;
 }
+
+// Encode path components exactly once, including characters encodeURI leaves
+// as fragments, queries or Markdown delimiters.
+export function encodeLocalPath(path) {
+  return path.split("/").map(p => encodeURIComponent(p).replace(/[!'()*]/g, ch => "%"+ch.charCodeAt(0).toString(16).toUpperCase())).join("/");
+}

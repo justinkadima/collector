@@ -31,8 +31,8 @@ CGO_ENABLED=0 go build ./...          # the stub path must keep compiling
 for f in web/*.js; do node --check "$f"; done
 ```
 
-CI runs exactly this on macOS, Linux and Windows. If it is green there, it is
-green here.
+CI runs format, vet and tests on Linux and builds the platform matrix.
+Native macOS and Windows runtime qualification requires separate evidence.
 
 For changes to saves, the optional real-browser regression suite runs the
 built executable with isolated temporary vaults; it never uses your own
@@ -60,6 +60,16 @@ conflicts and session isolation. Link diagnostics exercises duplicate-title
 selection, encoded paths, source navigation and qualified picker insertion.
 Relocation tests cover user-approved link updates, active descendants,
 attachment targets, exact revisions and an explicit discard.
+On Linux, with a real Chromium binary and Poppler's `pdfimages` and
+`pdftotext` tools installed, run the attachment parity test:
+
+```sh
+python3 scripts/test-attachments.py ./collector --chromium /path/to/chrome-headless-shell
+```
+
+It checks actual local images/audio, bytes and native-open arguments (a
+test-only viewer adapter), actual HTML/PDF exports, page-specific export,
+and an upload response arriving after navigation.
 Unit tests pin coalescing, storage bounds and link parsing/resolution. Use
 `--chromium /path/to/chromium` to select an existing browser.
 

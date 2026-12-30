@@ -237,7 +237,15 @@ file. Never remove the whole `.collector/` folder to rebuild search.
   renders — a video gets a player, an mp3 gets audio controls, a PDF gets a file
   card — so nothing but the extension and the path is stored, and the link still
   resolves in any other editor. Names are slugified and never overwritten
-  (`shot.png`, `shot-2.png`).
+  (`shot.png`, `shot-2.png`). Existing attachment paths containing spaces,
+  Unicode or literal percent characters remain supported; the same relative
+  resolution is used in preview, native open and HTML/PDF export. Imported
+  files are committed only after copying their complete bytes. If you switch
+  pages while a file is being imported, its bytes stay in the original
+  workspace and Collector does not add a link to the new note. HTML embeds
+  small files (up to 8 MiB) and links larger ones by absolute file URI; PDF
+  requires a working Chromium-family browser for automatic printing. Local
+  symlink paths and references outside the vault are refused.
 - **A lone link is a bookmark card.** `/bookmark` asks for a URL, fetches the
   title once on the server, and writes `[Title](https://…)` on its own line —
   plain markdown that happens to render as a card. A pasted `https://…` line

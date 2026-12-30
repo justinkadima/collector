@@ -648,6 +648,9 @@ func (s *Server) handleFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Cache-Control", "no-cache")
+	if mt := mimeForExt(strings.ToLower(filepath.Ext(abs))); mt != "application/octet-stream" {
+		w.Header().Set("Content-Type", mt)
+	}
 	http.ServeFile(w, r, abs)
 }
 

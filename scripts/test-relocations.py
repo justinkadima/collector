@@ -87,6 +87,7 @@ async def check(browser,binary):
             await expect(dlg).to_contain_text("../../assets/a%2520.pdf")
             await apply(dlg,"Updated 1 of 1 notes")
             assert (vault/"B/Deep/Moving.md").read_text()==prior.replace("../","../../")
+            assert (vault/"assets/a%20.pdf").read_bytes()==b"literal percent"
             await page.wait_for_function("collector.state.page.body.includes('../../assets/a%2520.pdf')")
             print("PASS page drag preserves current editor and rebases percent-encoded attachment only after approval",flush=True)
 

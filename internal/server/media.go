@@ -21,7 +21,6 @@ import (
 // Attachments live in one folder at the vault root, so a page can link to them
 // with a relative path and the vault stays portable. Nothing is stored twice:
 // the file is the attachment, the markdown line is the reference.
-const attachDir = "attachments"
 
 // mediaKind classifies by extension; the renderer and the picker filters agree
 // with this list.
@@ -59,52 +58,16 @@ func attachName(original string) string {
 // relative path. Names are de-duplicated rather than overwritten, because the
 // same screenshot often gets attached twice.
 func copyAttachment(v *vault.Vault, src string) (string, error) {
-	st, err := os.Stat(src)
-	if err != nil || st.IsDir() {
-		return "", vault.ErrNotFound
-	}
-	dir := filepath.Join(v.Root(), attachDir)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", err
-	}
-	name := attachName(src)
-	ext := filepath.Ext(name)
-	stem := strings.TrimSuffix(name, ext)
-	dest := filepath.Join(dir, name)
-	for i := 2; ; i++ {
-		if _, err := os.Stat(dest); errors.Is(err, os.ErrNotExist) {
-			break
-		}
-		dest = filepath.Join(dir, fmt.Sprintf("%s-%d%s", stem, i, ext))
-	}
 	in, err := os.Open(src)
 	if err != nil {
 		return "", err
 	}
 	defer in.Close()
-	out, err := os.CreateTemp(dir, ".incoming-*")
-	if err != nil {
-		return "", err
-	}
-	tmp := out.Name()
-	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
-		os.Remove(tmp)
-		return "", err
-	}
-	if err := out.Close(); err != nil {
-		os.Remove(tmp)
-		return "", err
-	}
-	if err := os.Rename(tmp, dest); err != nil {
-		os.Remove(tmp)
-		return "", err
-	}
-	rel, ok := v.RelOf(dest)
-	if !ok {
+	st, err := in.Stat()
+	if err != nil || !st.Mode().IsRegular() {
 		return "", vault.ErrInvalid
 	}
-	return rel, nil
+	return v.StoreAttachment(attachName(src), in)
 }
 
 // relFromPage rewrites a vault-relative path as a path relative to the page, so
@@ -129,7 +92,7 @@ type attachResp struct {
 	Size int64  `json:"size"`
 }
 
-func (s *Server) attachResponse(page, vaultRel string) attachResp {
+func attachResponse(v *vault.Vault, page, vaultRel string) attachResp {
 	name := path.Base(vaultRel)
 	out := attachResp{
 		Path: vaultRel,
@@ -137,8 +100,8 @@ func (s *Server) attachResponse(page, vaultRel string) attachResp {
 		Name: name,
 		Kind: mediaKind(name),
 	}
-	if s.v != nil {
-		if abs, err := s.v.FilePath(vaultRel); err == nil {
+	if v != nil {
+		if abs, err := v.FilePath(vaultRel); err == nil {
 			if st, err := os.Stat(abs); err == nil {
 				out.Size = st.Size()
 			}
@@ -180,8 +143,9 @@ func (s *Server) handleAttach(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
-	s.markWritten(rel)
-	writeJSON(w, http.StatusOK, map[string]any{"attachment": s.attachResponse(page, rel)})
+	// Let the watcher observe the new attachment without reading or hashing
+	// potentially large media into memory (or marking a different workspace).
+	writeJSON(w, http.StatusOK, map[string]any{"attachment": attachResponse(v, page, rel)})
 }
 
 // handleUpload takes bytes directly (drag and drop) and stores them the same way
@@ -199,44 +163,19 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, vault.ErrNotFound)
 		return
 	}
-	dir := filepath.Join(v.Root(), attachDir)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		writeErr(w, err)
-		return
-	}
-	final := attachName(name)
-	ext := filepath.Ext(final)
-	stem := strings.TrimSuffix(final, ext)
-	dest := filepath.Join(dir, final)
-	for i := 2; ; i++ {
-		if _, err := os.Stat(dest); errors.Is(err, os.ErrNotExist) {
-			break
-		}
-		dest = filepath.Join(dir, fmt.Sprintf("%s-%d%s", stem, i, ext))
-	}
-	out, err := os.Create(dest)
+	rel, err := v.StoreAttachment(attachName(name), http.MaxBytesReader(w, r.Body, 1<<30))
 	if err != nil {
-		writeErr(w, err)
+		var limit *http.MaxBytesError
+		if errors.As(err, &limit) {
+			writeErr(w, vault.ErrInvalid)
+		} else {
+			writeErr(w, err)
+		}
 		return
 	}
-	if _, err := io.Copy(out, http.MaxBytesReader(w, r.Body, 1<<30)); err != nil {
-		out.Close()
-		os.Remove(dest)
-		writeErr(w, vault.ErrInvalid)
-		return
-	}
-	if err := out.Close(); err != nil {
-		os.Remove(dest)
-		writeErr(w, err)
-		return
-	}
-	rel, ok := v.RelOf(dest)
-	if !ok {
-		writeErr(w, vault.ErrInvalid)
-		return
-	}
-	s.markWritten(rel)
-	writeJSON(w, http.StatusOK, map[string]any{"attachment": s.attachResponse(page, rel)})
+	// Let the watcher observe the new attachment without reading or hashing
+	// potentially large media into memory (or marking a different workspace).
+	writeJSON(w, http.StatusOK, map[string]any{"attachment": attachResponse(v, page, rel)})
 }
 
 // handleBookmark reads a page's <title> and description so a pasted URL can be
@@ -338,7 +277,7 @@ func (s *Server) handleOpenFile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, vault.ErrNotFound)
 		return
 	}
-	abs, err := v.FilePath(cleanRel(in.Path))
+	abs, err := v.FilePath(in.Path)
 	if err != nil {
 		writeErr(w, err)
 		return
@@ -356,6 +295,7 @@ func (s *Server) handleOpenFile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
+	go func() { _ = cmd.Wait() }()
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

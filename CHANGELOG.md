@@ -50,6 +50,14 @@ coordinates Collector and MCP writes; Markdown remains the source of truth.
   editor changes; late conflicts are reported per file. Fixed the tree
   drag/drop handler and no-clobber path allocation, including case collisions.
 
+- Attachments use the same canonical relative paths for preview, native
+  open and HTML/PDF export, including spaces, Unicode and literal percent
+  characters. Concurrent imports publish complete, uniquely named files
+  instead of replacing previous attachments. An upload that finishes after
+  navigation never inserts a link into the newly opened note. PDF export
+  tries working Chromium candidates and verifies fresh output before replacing
+  a destination; HTML export correctly embeds small local assets.
+
 ## 0.7.6 — 2026-12-30
 
 **Files:** no format or migration changes. Saves still write the same Markdown

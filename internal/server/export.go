@@ -1,8 +1,10 @@
 package server
 
 import (
+	"context"
 	"encoding/base64"
 	"fmt"
+	"html"
 	"io"
 	"io/fs"
 	"mime"
@@ -282,10 +284,10 @@ var assetAttr = regexp.MustCompile(`(src|href)="collector-asset:([^"]*)"`)
 
 // inlineAssets replaces the collector-asset: placeholders the renderer emits with
 // data URIs (small files) or absolute file:// links (large ones).
-func inlineAssets(html string, v *vault.Vault) string {
-	return assetAttr.ReplaceAllStringFunc(html, func(m string) string {
+func inlineAssets(body string, v *vault.Vault) string {
+	return assetAttr.ReplaceAllStringFunc(body, func(m string) string {
 		sub := assetAttr.FindStringSubmatch(m)
-		attr, rel := sub[1], sub[2]
+		attr, rel := sub[1], html.UnescapeString(sub[2])
 		if u, err := url.PathUnescape(rel); err == nil {
 			rel = u
 		}
@@ -304,9 +306,12 @@ func inlineAssets(html string, v *vault.Vault) string {
 		if err != nil {
 			return attr + `=""`
 		}
-		mt := mime.TypeByExtension(strings.ToLower(filepath.Ext(abs)))
-		if mt == "" {
-			mt = mimeForExt(strings.ToLower(filepath.Ext(abs)))
+		ext := strings.ToLower(filepath.Ext(abs))
+		mt := mimeForExt(ext)
+		if mt == "application/octet-stream" {
+			if known := mime.TypeByExtension(ext); known != "" {
+				mt = known
+			}
 		}
 		return attr + `="data:` + mt + `;base64,` + base64.StdEncoding.EncodeToString(data) + `"`
 	})
@@ -326,26 +331,63 @@ func stripInternalLinks(html string) string {
 }
 
 func fileURL(abs string) string {
-	u := url.URL{Scheme: "file", Path: abs}
-	return u.String()
+	p := filepath.ToSlash(abs)
+	if strings.HasPrefix(p, "//") {
+		host, rest, ok := strings.Cut(strings.TrimPrefix(p, "//"), "/")
+		if ok {
+			return (&url.URL{Scheme: "file", Host: host, Path: "/" + rest}).String()
+		}
+	}
+	if len(p) >= 2 && p[1] == ':' {
+		p = "/" + p
+	}
+	return (&url.URL{Scheme: "file", Path: p}).String()
 }
 
+// Stable MIME types for every extension recognized by mediaKind/the renderer,
+// rather than relying on platform-specific MIME registrations.
 func mimeForExt(ext string) string {
 	switch ext {
+	case ".png":
+		return "image/png"
+	case ".jpg", ".jpeg":
+		return "image/jpeg"
+	case ".gif":
+		return "image/gif"
+	case ".webp":
+		return "image/webp"
+	case ".bmp":
+		return "image/bmp"
+	case ".avif":
+		return "image/avif"
+	case ".heic":
+		return "image/heic"
+	case ".tiff":
+		return "image/tiff"
 	case ".mp4", ".m4v":
 		return "video/mp4"
 	case ".webm":
 		return "video/webm"
 	case ".mov":
 		return "video/quicktime"
+	case ".mkv":
+		return "video/x-matroska"
+	case ".ogv":
+		return "video/ogg"
 	case ".mp3":
 		return "audio/mpeg"
 	case ".m4a":
 		return "audio/mp4"
 	case ".wav":
 		return "audio/wav"
-	case ".ogg":
+	case ".ogg", ".oga":
 		return "audio/ogg"
+	case ".opus":
+		return "audio/ogg"
+	case ".flac":
+		return "audio/flac"
+	case ".aac":
+		return "audio/aac"
 	case ".svg":
 		return "image/svg+xml"
 	case ".pdf":
@@ -424,48 +466,34 @@ func pickSavePath(defaultName, prompt string) (string, bool, error) {
 // in the default browser with the print dialog up, where "Save as PDF" is one
 // click away — better than a button that just fails.
 func writePDF(doc, dst, title string) error {
-	if browser := findChrome(); browser != "" {
-		tmp, err := os.CreateTemp("", "collector-export-*.html")
+	browsers := findChromes()
+	if len(browsers) > 0 {
+		tmp, err := os.CreateTemp("", "collector-print-*.html")
 		if err != nil {
 			return err
 		}
 		tmpPath := tmp.Name()
 		defer os.Remove(tmpPath)
 		if _, err := tmp.WriteString(doc); err != nil {
-			tmp.Close()
+			_ = tmp.Close()
 			return err
 		}
-		tmp.Close()
-
-		prof, err := os.MkdirTemp("", "collector-chrome-*")
-		if err == nil {
-			defer os.RemoveAll(prof)
+		if err := tmp.Close(); err != nil {
+			return err
 		}
-		args := []string{
-			"--headless=new",
-			"--disable-gpu",
-			"--no-first-run",
-			"--no-default-browser-check",
-			"--no-pdf-header-footer",
-			"--print-to-pdf-no-header",
-			"--virtual-time-budget=5000",
-			"--print-to-pdf=" + dst,
-			fileURL(tmpPath),
-		}
-		if prof != "" {
-			args = append([]string{"--user-data-dir=" + prof}, args...)
-		}
-		cmd := exec.Command(browser, args...)
-		out, err := cmd.CombinedOutput()
-		if err == nil {
-			if st, serr := os.Stat(dst); serr == nil && st.Size() > 0 {
-				return nil
+		// Do not mistake an old existing PDF for successful new output.
+		// Each candidate writes its own temporary file and the destination is
+		// replaced only after Chromium actually produces a PDF.
+		var failures []string
+		for _, browser := range browsers {
+			if err := printPDFWith(browser, tmpPath, dst); err != nil {
+				failures = append(failures, filepath.Base(browser)+": "+err.Error())
+				continue
 			}
-			err = fmt.Errorf("no pdf produced")
+			return nil
 		}
-		return fmt.Errorf("pdf export failed: %w: %s", err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("pdf export failed: %s", strings.Join(failures, "; "))
 	}
-
 	// No Chromium: hand it to the browser's print dialog instead.
 	htmlDst := strings.TrimSuffix(dst, filepath.Ext(dst)) + ".html"
 	page := strings.Replace(doc, "</body>",
@@ -488,8 +516,47 @@ func writePDF(doc, dst, title string) error {
 	return fmt.Errorf("no Chromium found for PDF export — opened %s instead, choose “Save as PDF” in the print dialog", filepath.Base(htmlDst))
 }
 
-// findChrome looks for a Chromium-family browser that can print to PDF.
-func findChrome() string {
+func printPDFWith(browser, htmlPath, dst string) error {
+	prof, err := os.MkdirTemp("", "collector-chrome-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(prof)
+	file, err := os.CreateTemp(filepath.Dir(dst), ".collector-pdf-*.pdf")
+	if err != nil {
+		return err
+	}
+	tmp := file.Name()
+	_ = file.Close()
+	defer os.Remove(tmp)
+	args := []string{
+		"--user-data-dir=" + prof,
+		"--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
+		"--no-pdf-header-footer", "--print-to-pdf-no-header", "--virtual-time-budget=5000",
+		"--print-to-pdf=" + tmp, fileURL(htmlPath),
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, browser, args...).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
+	}
+	f, err := os.Open(tmp)
+	if err != nil {
+		return err
+	}
+	magic := make([]byte, 5)
+	_, err = io.ReadFull(f, magic)
+	_ = f.Close()
+	if err != nil || string(magic) != "%PDF-" {
+		return fmt.Errorf("no PDF produced")
+	}
+	return os.Rename(tmp, dst)
+}
+
+// Try each installed Chromium-family candidate, since a stale distribution
+// wrapper or partially installed browser should not hide a working one.
+func findChromes() []string {
 	candidates := []string{
 		"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
 		"/Applications/Chromium.app/Contents/MacOS/Chromium",
@@ -497,17 +564,36 @@ func findChrome() string {
 		"/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
 		"/Applications/Arc.app/Contents/MacOS/Arc",
 	}
+	if runtime.GOOS == "windows" {
+		for _, env := range []string{"ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"} {
+			if root := os.Getenv(env); root != "" {
+				candidates = append(candidates,
+					filepath.Join(root, "Google", "Chrome", "Application", "chrome.exe"),
+					filepath.Join(root, "Microsoft", "Edge", "Application", "msedge.exe"),
+					filepath.Join(root, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"))
+			}
+		}
+	}
+	var out []string
+	seen := map[string]bool{}
+	add := func(path string) {
+		if seen[path] {
+			return
+		}
+		seen[path] = true
+		out = append(out, path)
+	}
 	for _, p := range candidates {
 		if st, err := os.Stat(p); err == nil && !st.IsDir() {
-			return p
+			add(p)
 		}
 	}
-	for _, name := range []string{"google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "brave-browser", "microsoft-edge", "chrome-headless-shell"} {
+	for _, name := range []string{"google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "brave-browser", "microsoft-edge", "chrome-headless-shell", "chrome", "msedge"} {
 		if p, err := exec.LookPath(name); err == nil {
-			return p
+			add(p)
 		}
 	}
-	return ""
+	return out
 }
 
 func htmlEsc(s string) string {

@@ -33,8 +33,8 @@ const remoteURL = (u) => u.startsWith("//") ? "https:" + u : u;
 
 // A markdown image link is the storage format for every attachment; the
 // extension decides how it renders.
-const VIDEO_RE = /\.(mp4|webm|mov|m4v|mkv|ogv|ogg)$/i;
-const AUDIO_RE = /\.(mp3|wav|m4a|oga|flac|aac|opus)$/i;
+const VIDEO_RE = /\.(mp4|webm|mov|m4v|mkv|ogv)$/i;
+const AUDIO_RE = /\.(mp3|wav|m4a|ogg|oga|flac|aac|opus)$/i;
 const IMAGE_RE = /\.(png|jpe?g|gif|webp|bmp|svg|avif|heic|tiff)$/i;
 
 function mediaTag(src) {

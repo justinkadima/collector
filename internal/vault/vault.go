@@ -816,8 +816,11 @@ func (v *Vault) Abs(rel string) (string, error) {
 // FilePath validates a vault-relative path and returns the absolute path of an
 // existing file (used to serve images and attachments).
 func (v *Vault) FilePath(rel string) (string, error) {
+	if !validLinkPath(rel) {
+		return "", ErrInvalid
+	}
 	_, clean, err := v.resolve(rel)
-	if err != nil || clean == "" {
+	if err != nil || clean != rel {
 		return "", ErrInvalid
 	}
 	abs, st, err := checkedPath(v.root, clean, false)

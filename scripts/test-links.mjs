@@ -50,3 +50,18 @@ assert.match(html,/href="assets\/a%20b.pdf"/);
 assert.match(html,/class="missing-attachment"/);
 assert.doesNotMatch(html,/src="\.\.\/\.\.\/outside\.png"/);
 console.log("PASS wiki candidates, qualified links, percent/Unicode relative paths, escaping and Markdown rendering");
+
+const { encodeLocalPath } = await import(linkModule);
+for (const [tag,extensions] of [
+  ["img", "png jpg jpeg gif webp bmp svg avif heic tiff"],
+  ["video", "mp4 webm mov m4v mkv ogv"],
+  ["audio", "mp3 wav m4a ogg oga flac aac opus"],
+  ["a", "pdf zip txt"],
+]) for (const ext of extensions.split(" ")) {
+  const path = "assets/Deep/Café a%20 &(x)#." + ext;
+  const target = "../" + encodeLocalPath(path);
+  assert.equal(resolveRelative("Notes/Home.md",target),path);
+  const markup = renderMarkdown("![attachment]("+target+")",ctx);
+  assert.match(markup,new RegExp("<"+tag+"\\b"),markup);
+}
+console.log("PASS all supported attachment renderer extensions and percent/Unicode/fragment/parenthesis round trips");
