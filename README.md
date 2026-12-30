@@ -95,7 +95,15 @@ the tile.
   metadata directory. The `.collector/trash/` directory contains your deleted
   files and is not a disposable cache.
 - **Delete is a move, not an unlink.** Removed pages and folders go to
-  `<vault>/.collector/trash/<timestamp>/`.
+  `<vault>/.collector/trash/<timestamp>-<unique>/`. Open **Trash…** in the
+  workspace menu to see original paths and deletion times and restore pages
+  or whole folders (including attachments). If a live path is occupied,
+  choose another path; Collector never merges or replaces it. Older timestamp
+  buckets also remain recoverable; because they did not record the exact
+  deletion root, both their directories and files can be selected. There is
+  no automatic purge. Do not remove these buckets when rebuilding the index.
+  Symlinks and unsafe paths are refused; restore requires filesystem support
+  for a non-replacing move.
 - **Attachments are ordinary files** in `<vault>/attachments/`, referenced by a
   page-relative markdown link. The app copies a file in once and never again;
   delete the link and the file is still yours to keep or delete.

@@ -1,5 +1,5 @@
 ---
-status: backlog
+status: ready
 milestone: 0.8
 priority: P1
 rank: 6

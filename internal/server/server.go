@@ -117,6 +117,8 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /api/rename", auth(s.handleRename))
 	mux.HandleFunc("POST /api/move", auth(s.handleMove))
 	mux.HandleFunc("POST /api/delete", auth(s.handleDelete))
+	mux.HandleFunc("GET /api/trash", auth(s.handleTrash))
+	mux.HandleFunc("POST /api/trash/restore", auth(s.handleRestore))
 	mux.HandleFunc("GET /api/db", auth(s.handleGetDB))
 	mux.HandleFunc("POST /api/db", auth(s.handleSetView))
 	mux.HandleFunc("POST /api/db/row", auth(s.handleAddRow))

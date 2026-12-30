@@ -272,7 +272,7 @@ func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
-	rel := cleanRel(in.Path)
+	rel := in.Path
 	if rel == "" {
 		writeErr(w, vault.ErrInvalid)
 		return
@@ -304,6 +304,67 @@ func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "isDir": isDir})
+}
+
+func (s *Server) handleTrash(w http.ResponseWriter, r *http.Request) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.v == nil {
+		writeErr(w, vault.ErrNotFound)
+		return
+	}
+	entries, err := s.v.Trash()
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"entries": entries, "workspace": s.v.Root()})
+}
+
+func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		ID        string `json:"id"`
+		Target    string `json:"target"`
+		Workspace string `json:"workspace"`
+	}
+	if err := readJSON(r, &in); err != nil {
+		writeErr(w, err)
+		return
+	}
+	// Keep this operation and its index update bound to the listed workspace.
+	s.mu.RLock()
+	v, ix := s.v, s.idx
+	if v == nil {
+		s.mu.RUnlock()
+		writeErr(w, vault.ErrNotFound)
+		return
+	}
+	if in.Workspace != v.Root() {
+		s.mu.RUnlock()
+		writeJSON(w, http.StatusConflict, map[string]string{"code": "workspace_changed", "error": "Workspace changed; reopen Trash."})
+		return
+	}
+	entry, err := v.Restore(in.ID, in.Target)
+	if err != nil {
+		s.mu.RUnlock()
+		writeErr(w, err)
+		return
+	}
+	out := map[string]any{"entry": entry}
+	if ix != nil {
+		pages, err := v.AllPages()
+		if err == nil {
+			err = ix.ReplaceAll(pages)
+		}
+		if err != nil {
+			// The filesystem move succeeded. Never report a failed restore
+			// that might encourage a second attempt on a now-missing ID.
+			out["indexWarning"] = "Restored on disk; search index refresh failed. Reopen the workspace or run offline reindex."
+		}
+	}
+	s.mu.RUnlock()
+	s.broadcast(map[string]any{"type": "fs", "paths": []string{entry.Path}})
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) reindexAll(v *vault.Vault, ix *index.Index) {

@@ -23,6 +23,13 @@ coordinates Collector and MCP writes; Markdown remains the source of truth.
 - Database view changes and description saves share revision acknowledgements,
   so an in-flight metadata write does not discard a newer local text edit.
 
+- Workspace **Trash…** lists deleted paths and times and restores pages or
+  whole directories, preserving their original bytes and attachments. Each
+  deletion has a unique bucket, even when the same path is deleted twice in a
+  second. Occupied destinations require another path; old timestamp-only
+  trash remains recoverable. No automatic purge or overwrite, and symlinks are
+  refused. Restored notes are reindexed for search and backlinks.
+
 ## 0.7.6 — 2026-12-30
 
 **Files:** no format or migration changes. Saves still write the same Markdown

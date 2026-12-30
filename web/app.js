@@ -2497,11 +2497,151 @@ function openWorkspaceMenu(x, y) {
     { head: state.workspace || "No folder open", path: true },
     { label: "Open another folder…", icon: "folder-open", action: pickFolder },
     { label: "Reveal in Finder", icon: "external", action: () => reveal("") },
+    { label: "Trash…", icon: "trash", action: openTrash },
     "-",
     { label: state.theme === "dark" ? "Light mode" : "Dark mode", icon: state.theme === "dark" ? "sun" : "moon", action: toggleTheme },
     { label: "New page", icon: "plus", hint: "⌘N", action: () => createPage() },
     { label: "Search", icon: "search", hint: "⌘P", action: openPalette },
   ]);
+}
+
+async function openTrash() {
+  if (!state.workspace) return;
+  const workspace = state.workspace;
+  let data;
+  try {
+    data = await api("/api/trash");
+  } catch (err) {
+    toast(err.message, "error");
+    return;
+  }
+  if (state.workspace !== workspace || data.workspace !== workspace) return;
+  const dialog = document.createElement("dialog");
+  dialog.className = "trash-dialog palette";
+  dialog.setAttribute("aria-labelledby", "trash-title");
+  dialog.innerHTML = `<header class="trash-head">
+    <div><h2 id="trash-title">Trash</h2>
+    <p>Restore deleted pages and folders. Existing files are never replaced.</p></div>
+    <button class="btn-ghost" data-close>Close</button>
+  </header><div class="trash-list"></div><div class="trash-status" role="status" aria-live="polite"></div>`;
+  document.body.appendChild(dialog);
+  const list = $(".trash-list", dialog);
+  const status = $(".trash-status", dialog);
+  const close = $("[data-close]", dialog);
+  let busy = false;
+  close.onclick = () => dialog.close();
+  dialog.addEventListener("cancel", (e) => { if (busy) e.preventDefault(); });
+  dialog.addEventListener("close", () => dialog.remove(), { once: true });
+
+  function render(entries) {
+    list.replaceChildren();
+    if (!entries.length) {
+      const empty = document.createElement("p");
+      empty.className = "palette-empty";
+      empty.textContent = "Trash is empty.";
+      list.append(empty);
+    }
+    for (const entry of entries) {
+      const row = document.createElement("form");
+      row.className = "trash-row";
+      const glyph = document.createElement("span");
+      glyph.className = "trash-icon";
+      glyph.innerHTML = icon(entry.dir ? "folder" : "file");
+      const detail = document.createElement("div");
+      detail.className = "trash-detail";
+      const name = document.createElement("div");
+      name.className = "trash-path";
+      name.textContent = entry.path;
+      const stamp = document.createElement("div");
+      stamp.className = "trash-time";
+      stamp.textContent = new Date(entry.deletedAt).toLocaleString() + (entry.legacy ? " · older trash" : "");
+      const choice = document.createElement("label");
+      choice.className = "trash-choice";
+      choice.hidden = true;
+      choice.textContent = "Restore to another path";
+      const input = document.createElement("input");
+      input.type = "text";
+      input.value = entry.path;
+      input.disabled = true;
+      input.required = true;
+      choice.append(input);
+      detail.append(name, stamp, choice);
+      const button = document.createElement("button");
+      button.className = "btn-primary";
+      button.type = "submit";
+      button.textContent = "Restore";
+      button.setAttribute("aria-label", "Restore " + entry.path);
+      row.append(glyph, detail, button);
+      list.append(row);
+      row.onsubmit = async (e) => {
+        e.preventDefault();
+        if (busy || state.workspace !== workspace) return;
+        busy = true;
+        close.disabled = true;
+        button.disabled = true;
+        status.textContent = "";
+        try {
+          if (!(await flushPendingSave()) || state.workspace !== workspace) {
+            status.textContent = "Close Trash and resolve the pending edit before restoring.";
+            return;
+          }
+          const result = await api("/api/trash/restore", {
+            method: "POST",
+            body: { id: entry.id, target: input.disabled ? "" : input.value, workspace },
+          });
+          status.textContent = result.indexWarning || "Restored " + result.entry.path;
+          row.remove();
+          if (state.workspace === workspace) {
+            const parent = dirOf(result.entry.path);
+            if (parent) {
+              let path = parent;
+              while (path) { state.expanded.add(path); path = dirOf(path); }
+              saveExpanded();
+            }
+            await refreshTree();
+            refreshCalendar();
+            state.db?._refresh?.();
+            const cur = state.page?.path;
+            if (cur) {
+              try {
+                const current = await api("/api/page?path=" + encodeURIComponent(cur));
+                if (state.workspace === workspace && state.page?.path === cur) {
+                  state.backlinks = current.backlinks || [];
+                  renderBacklinks();
+                  if (!state.dirty && !state.conflict && !blocks?.isEditing?.()) renderPreview();
+                }
+              } catch { /* restored object is on disk; current page may have changed */ }
+            }
+            try {
+              const fresh = await api("/api/trash");
+              if (fresh.workspace === workspace) render(fresh.entries);
+            } catch { /* leave successful restore visible */ }
+          }
+        } catch (err) {
+          if ((err.status === 409 && err.code === "conflict") || err.status === 400) {
+            choice.hidden = false;
+            input.disabled = false;
+            button.textContent = "Restore to new path";
+            button.setAttribute("aria-label", "Restore to new path: " + entry.path);
+            status.textContent = err.status === 409
+              ? "That path is occupied. Choose another path; nothing has been replaced."
+              : "Cannot restore using that path. Choose a valid path; nothing has been replaced.";
+            input.focus();
+            input.select();
+          } else {
+            status.textContent = err.message;
+          }
+        } finally {
+          busy = false;
+          close.disabled = false;
+          button.disabled = false;
+        }
+      };
+    }
+  }
+  render(data.entries);
+  dialog.showModal();
+  close.focus();
 }
 
 function renameInTree(path) {

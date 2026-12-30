@@ -584,40 +584,6 @@ func (v *Vault) Move(rel, newDir string) (Page, error) {
 	return v.readLocked(target)
 }
 
-func (v *Vault) Delete(rel string) error {
-	unlock, err := v.lockWrite()
-	if err != nil {
-		return err
-	}
-	defer unlock()
-
-	abs, clean, err := v.resolve(rel)
-	if err != nil {
-		return err
-	}
-	if clean == "" {
-		return ErrInvalid
-	}
-	if _, err := os.Stat(abs); err != nil {
-		return ErrNotFound
-	}
-	trash := filepath.Join(v.MetaDir(), "trash", time.Now().UTC().Format("20060102-150405"))
-	dst := filepath.Join(trash, filepath.FromSlash(clean))
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-		return err
-	}
-	if err := os.Rename(abs, dst); err != nil {
-		return err
-	}
-	// Remove now-empty parent directories, up to the vault root.
-	for d := filepath.Dir(abs); d != v.root && strings.HasPrefix(d, v.root); d = filepath.Dir(d) {
-		if err := os.Remove(d); err != nil {
-			break
-		}
-	}
-	return nil
-}
-
 // AllPages walks the vault and parses every markdown file. Used to build the
 // search index (and at startup to pick up external edits).
 func (v *Vault) AllPages() ([]Page, error) {
