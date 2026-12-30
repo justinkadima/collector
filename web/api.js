@@ -4,6 +4,15 @@
 const params = new URLSearchParams(location.search);
 export const TOKEN = params.get("t") || sessionStorage.getItem("collector-token") || "";
 if (TOKEN) sessionStorage.setItem("collector-token", TOKEN);
+// Each actual document instance gets its own identifier, even if the browser
+// duplicates a tab's sessionStorage.
+export const CLIENT = globalThis.crypto?.randomUUID?.() || Math.random().toString(36).slice(2);
+let workspace = "";
+export function setApiWorkspace(value) { workspace = value || ""; }
+export function requestHeaders() {
+  return { "X-Collector-Token": TOKEN, "X-Collector-Client": CLIENT,
+           ...(workspace ? {"X-Collector-Workspace": encodeURIComponent(workspace)} : {}) };
+}
 
 export class ApiError extends Error {
   constructor(message, status, code) {
@@ -18,7 +27,7 @@ export async function api(path, { method = "GET", body } = {}) {
     method,
     headers: {
       "Content-Type": "application/json",
-      "X-Collector-Token": TOKEN,
+      ...requestHeaders(),
     },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
@@ -38,5 +47,5 @@ export async function api(path, { method = "GET", body } = {}) {
 }
 
 export function fileUrl(rel) {
-  return `/files?path=${encodeURIComponent(rel)}&t=${encodeURIComponent(TOKEN)}`;
+  return `/files?path=${encodeURIComponent(rel)}&t=${encodeURIComponent(TOKEN)}&workspace=${encodeURIComponent(workspace)}`;
 }

@@ -58,6 +58,14 @@ coordinates Collector and MCP writes; Markdown remains the source of truth.
   tries working Chromium candidates and verifies fresh output before replacing
   a destination; HTML export correctly embeds small local assets.
 
+- External directory moves, removals and immediate recreation now reconcile
+  descendant search, backlinks and calendar entries without reloading an
+  unrelated editor. Browser sessions compare their acknowledged revisions
+  even when another process has already updated the shared search index.
+  Delayed acknowledgements cannot erase a newer external conflict; switching
+  workspaces in a different tab blocks saves to the wrong vault. Canceling
+  browser close after a failed save preserves the local draft.
+
 ## 0.7.6 — 2026-12-30
 
 **Files:** no format or migration changes. Saves still write the same Markdown

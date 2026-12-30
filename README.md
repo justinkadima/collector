@@ -126,6 +126,25 @@ using the vault and move **only** `.collector/index.db`, `index.db-wal`, and
 Then run the command again. Keep the entire trash directory and every other
 file. Never remove the whole `.collector/` folder to rebuild search.
 
+## Save and crash-recovery limits
+
+Wait for **Saved** before closing a window or stopping Collector. The app
+checks complete-file revisions and serializes cooperating Collector/MCP
+writes; a conflicting writer never silently replaces your newer draft.
+A second browser window or a real external write is checked against the
+last acknowledged revision, and a tab whose workspace changed elsewhere
+must reopen its original workspace before editing it. Populated directory
+moves and recreation are reconciled with search, links and the calendar.
+
+Browser close warnings and best-effort background saves are not guarantees:
+the OS can terminate a process, an unsent draft may be lost, and an abrupt
+power failure can lose writes not yet flushed by the filesystem. Collector
+uses same-directory temporary writes and rename, not an independent persistent
+copy of every draft, and does not promise power-loss durability or recovery
+of unacknowledged typing. A canceled close leaves the editor and its draft
+open. Keep backups of the Markdown vault; the SQLite search index is
+disposable and contains no independent recovery history.
+
 ## What it does
 
 - Sidebar tree with inline rename, drag-to-move for pages and folders, new

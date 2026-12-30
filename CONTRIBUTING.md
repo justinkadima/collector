@@ -47,6 +47,7 @@ python3 scripts/test-trash.py ./collector
 python3 scripts/test-undo.py ./collector
 python3 scripts/test-links.py ./collector
 python3 scripts/test-relocations.py ./collector
+python3 scripts/test-durability.py ./collector
 node scripts/test-history.mjs
 node scripts/test-links.mjs
 ```
@@ -59,7 +60,10 @@ structural edits, cells, tasks, drag gestures, save acknowledgements, external
 conflicts and session isolation. Link diagnostics exercises duplicate-title
 selection, encoded paths, source navigation and qualified picker insertion.
 Relocation tests cover user-approved link updates, active descendants,
-attachment targets, exact revisions and an explicit discard.
+attachment targets, exact revisions and an explicit discard. Durability
+tests exercise real directory moves and recreation, two browser sessions,
+real stdio MCP writes, a delayed acknowledgement after an external edit,
+workspace isolation with identical bytes and canceled close after failure.
 On Linux, with a real Chromium binary and Poppler's `pdfimages` and
 `pdftotext` tools installed, run the attachment parity test:
 

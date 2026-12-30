@@ -227,7 +227,7 @@ func (s *Server) handleApplyLinkUpdates(w http.ResponseWriter, r *http.Request) 
 	}
 	s.mu.RUnlock()
 	if len(changed) > 0 {
-		s.broadcast(map[string]any{"type": "fs", "paths": changed})
+		s.notifyFS(r, v, changed, nil)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"results": results, "updated": len(changed), "workspace": v.Root(), "indexWarning": warning})
 }

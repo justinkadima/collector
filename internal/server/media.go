@@ -125,6 +125,9 @@ func (s *Server) handleAttach(w http.ResponseWriter, r *http.Request) {
 	s.mu.RLock()
 	v := s.v
 	s.mu.RUnlock()
+	if !workspaceMatches(w, r, v) {
+		return
+	}
 	if v == nil {
 		writeErr(w, vault.ErrNotFound)
 		return
@@ -159,6 +162,9 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	s.mu.RLock()
 	v := s.v
 	s.mu.RUnlock()
+	if !workspaceMatches(w, r, v) {
+		return
+	}
 	if v == nil {
 		writeErr(w, vault.ErrNotFound)
 		return
@@ -273,6 +279,9 @@ func (s *Server) handleOpenFile(w http.ResponseWriter, r *http.Request) {
 	s.mu.RLock()
 	v := s.v
 	s.mu.RUnlock()
+	if !workspaceMatches(w, r, v) {
+		return
+	}
 	if v == nil {
 		writeErr(w, vault.ErrNotFound)
 		return

@@ -11,6 +11,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path"
@@ -39,8 +40,8 @@ type Server struct {
 	watcher   *fsnotify.Watcher
 	watchDone chan struct{}
 
-	writtenMu sync.Mutex
-	written   map[string]writtenFile // what our own writes left on disk
+	mutationMu sync.Mutex             // serializes local mutations with watcher indexing
+	observed   map[string]index.Stamp // last disk identity seen by this server (not shared SQLite)
 
 	planMu    sync.Mutex
 	linkPlans map[string]pendingLinkPlan
@@ -57,11 +58,10 @@ func New(store *config.Store, web fs.FS, token string) *Server {
 		token = randomToken()
 	}
 	return &Server{
-		store:   store,
-		web:     web,
-		token:   token,
-		written: map[string]writtenFile{},
-		subs:    map[chan []byte]struct{}{},
+		store: store,
+		web:   web,
+		token: token,
+		subs:  map[chan []byte]struct{}{},
 	}
 }
 
@@ -178,8 +178,58 @@ func (s *Server) requireToken(next http.HandlerFunc) http.HandlerFunc {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 			return
 		}
+		// A browser tab must never edit a different workspace merely because
+		// another tab switched the server. Serialize short mutations (and
+		// workspace switches) with the watcher so a local write and its
+		// index/SSE acknowledgement stay ordered. Long picker/upload/export
+		// operations instead check the captured vault itself.
+		if r.Method != http.MethodGet && shortMutation(r.URL.Path) {
+			s.mutationMu.Lock()
+			defer s.mutationMu.Unlock()
+			if r.URL.Path != "/api/workspace" {
+				s.mu.RLock()
+				active := s.v
+				s.mu.RUnlock()
+				if !workspaceMatches(w, r, active) {
+					return
+				}
+			}
+		}
 		next(w, r)
 	}
+}
+
+func shortMutation(p string) bool {
+	switch p {
+	case "/api/workspace", "/api/page", "/api/rename", "/api/move", "/api/delete", "/api/trash/restore", "/api/db", "/api/db/row", "/api/prop", "/api/link-updates/apply", "/api/link-updates/discard":
+		return true
+	}
+	return false
+}
+
+func workspaceMatches(w http.ResponseWriter, r *http.Request, v *vault.Vault) bool {
+	raw := r.Header.Get("X-Collector-Workspace")
+	var workspace string
+	var err error
+	if raw != "" {
+		workspace, err = url.PathUnescape(raw)
+	} else {
+		workspace = r.URL.Query().Get("workspace")
+	}
+	if workspace == "" && err == nil {
+		return true
+	} // legacy API clients
+	if err != nil || v == nil || workspace != v.Root() {
+		writeJSON(w, http.StatusConflict, map[string]string{"code": "workspace_changed", "error": "Workspace changed in another window. Reopen the original workspace before saving."})
+		return false
+	}
+	return true
+}
+
+// Every local mutation notifies other browser sessions directly. Only the
+// originating client may ignore its message; independent fs writes have no origin.
+func (s *Server) notifyFS(r *http.Request, v *vault.Vault, paths, subtrees []string) {
+	s.broadcast(map[string]any{"type": "fs", "paths": paths, "subtrees": subtrees, "workspace": v.Root(), "origin": r.Header.Get("X-Collector-Client")})
 }
 
 // ---- workspace lifecycle ----
@@ -247,11 +297,6 @@ func (s *Server) OpenWorkspace(root string) (bootstrapResp, error) {
 		s.mu.Unlock()
 		return s.bootstrap(), nil
 	}
-	s.stopWatchingLocked()
-	if s.idx != nil {
-		s.idx.Close()
-		s.idx = nil
-	}
 	v, err := vault.New(abs)
 	if err != nil {
 		s.mu.Unlock()
@@ -271,7 +316,17 @@ func (s *Server) OpenWorkspace(root string) (bootstrapResp, error) {
 		s.mu.Unlock()
 		return bootstrapResp{}, err
 	}
+	// Prepare and validate the replacement first. A failed open must
+	// leave the previous workspace and its watcher/index operational.
+	s.stopWatchingLocked()
+	if s.idx != nil {
+		_ = s.idx.Close()
+	}
 	s.v, s.idx = v, ix
+	s.observed = map[string]index.Stamp{}
+	for _, p := range pages {
+		s.observed[p.Path] = pageStamp(p)
+	}
 	s.startWatchingLocked(v)
 	s.mu.Unlock()
 
@@ -365,7 +420,7 @@ func (s *Server) watchLoop(v *vault.Vault, w *fsnotify.Watcher, done chan struct
 				return
 			}
 			if ev.Op&(fsnotify.Create|fsnotify.Rename) != 0 {
-				if st, err := os.Stat(ev.Name); err == nil && st.IsDir() && !ignoredDir(filepath.Base(ev.Name)) {
+				if st, err := os.Lstat(ev.Name); err == nil && st.IsDir() && !ignoredDir(filepath.Base(ev.Name)) {
 					_ = addRecursive(w, ev.Name)
 				}
 			}
@@ -383,6 +438,12 @@ func (s *Server) watchLoop(v *vault.Vault, w *fsnotify.Watcher, done chan struct
 				return
 			}
 			log.Printf("watcher: %v", err)
+			// Lost events may include entire directory moves. Re-register
+			// current watches and reconcile the real tree at the next tick.
+			if err == fsnotify.ErrEventOverflow {
+				_ = addRecursive(w, v.Root())
+				pending[""] = struct{}{}
+			}
 		case <-ticker.C:
 			if len(pending) == 0 {
 				continue
@@ -397,10 +458,19 @@ func (s *Server) watchLoop(v *vault.Vault, w *fsnotify.Watcher, done chan struct
 	}
 }
 
+// A directory event can be the only notification of an entire populated
+// subtree arriving, disappearing or being recreated. Reconcile exact page
+// identities, not just its name or an elapsed-time own-write marker.
+func pageStamp(p vault.Page) index.Stamp {
+	return index.Stamp{Hash: p.Hash, ModTime: p.ModTime, Size: p.Size}
+}
+
 func (s *Server) applyExternalChanges(v *vault.Vault, rels []string) {
+	s.mutationMu.Lock()
+	defer s.mutationMu.Unlock()
 	sort.Strings(rels)
-	changed := make([]string, 0, len(rels))
-	touched := make([]string, 0, 1)
+	changed, touched := map[string]bool{}, map[string]bool{}
+	var reconciled []string
 	s.mu.Lock()
 	ix := s.idx
 	if ix == nil || s.v != v {
@@ -408,69 +478,119 @@ func (s *Server) applyExternalChanges(v *vault.Vault, rels []string) {
 		return
 	}
 	for _, rel := range rels {
+		if rel == "." {
+			rel = ""
+		}
 		if hiddenRel(rel) {
 			continue
 		}
-		abs, absErr := v.Abs(rel)
-		var st os.FileInfo
-		var err error
-		if absErr == nil {
-			st, err = os.Stat(abs)
-		} else {
-			err = absErr
+		covered := false
+		for _, root := range reconciled {
+			if root == "" || rel == root || strings.HasPrefix(rel, root+"/") {
+				covered = true
+				break
+			}
 		}
-		switch {
-		case err != nil:
-			if s.wroteRecently(rel) {
-				break
-			}
-			if err := ix.Remove(rel); err == nil {
-				changed = append(changed, rel)
-			}
-		case st.IsDir():
-			if s.wroteRecently(rel) {
-				break
-			}
-			changed = append(changed, rel)
-		case strings.EqualFold(filepath.Ext(rel), ".md"):
-			p, rerr := v.Read(rel)
-			if rerr != nil {
-				break
-			}
-			// Our own write is recognised by its bytes: what comes back off the
-			// disk is what we just put there, and the index already has it.
-			if s.wroteThis(rel, p.Hash, p.ModTime) {
-				break
-			}
-			// A sync client re-materialises a file without changing a byte of
-			// it, and an editor can save a document it did not edit: the stamp
-			// moves and the page does not. Take the new stamp, say "touch", and
-			// leave whatever the reader has open exactly where it is.
-			if old, ok, _ := ix.Stamp(rel); ok && old.Hash != "" && old.Hash == p.Hash {
-				if old.ModTime != p.ModTime || old.Size != p.Size {
-					if err := ix.Touch(rel, p.Hash, p.ModTime, p.Size); err == nil {
-						touched = append(touched, rel)
-					}
+		if covered {
+			continue
+		}
+		pages, directory, err := v.WatchPages(rel)
+		if err != nil {
+			log.Printf("watch read %q: %v", rel, err)
+			continue
+		}
+		stamps, err := ix.StampsUnder(rel)
+		if err != nil {
+			log.Printf("watch index %q: %v", rel, err)
+			continue
+		}
+		var upserts, touches []vault.Page
+		var removals []string
+		// SQLite is shared with other Collector/MCP processes, which may
+		// have updated it before our watcher sees the event. Compare the
+		// notification against this server's own last-seen disk identities.
+		if s.observed == nil {
+			s.observed = map[string]index.Stamp{}
+		}
+		prior := map[string]index.Stamp{}
+		if _, exact := s.observed[rel]; directory || len(pages) == 0 || !exact {
+			for name, stamp := range s.observed {
+				if rel == "" || name == rel || strings.HasPrefix(name, rel+"/") {
+					prior[name] = stamp
 				}
-				break
 			}
-			if err := ix.Upsert(p); err == nil {
-				changed = append(changed, rel)
+		} else if old, ok := s.observed[rel]; ok {
+			prior[rel] = old
+		}
+		var observedChanged, observedTouched []string
+		for _, p := range pages {
+			old, ok := stamps[p.Path]
+			delete(stamps, p.Path)
+			before, seen := prior[p.Path]
+			delete(prior, p.Path)
+			if !seen || before.Hash != p.Hash {
+				observedChanged = append(observedChanged, p.Path)
+			} else if before.ModTime != p.ModTime || before.Size != p.Size {
+				observedTouched = append(observedTouched, p.Path)
 			}
-		default:
-			if s.wroteRecently(rel) {
-				break
+			// Local writes directly notify other windows after indexing; only
+			// exact indexed content identity can suppress this duplicate event.
+			if ok && old.Hash != "" && old.Hash == p.Hash {
+				if old.ModTime != p.ModTime || old.Size != p.Size {
+					touches = append(touches, p)
+				}
+				continue
 			}
-			changed = append(changed, rel)
+			upserts = append(upserts, p)
+		}
+		for path := range stamps {
+			removals = append(removals, path)
+		}
+		if len(upserts)+len(touches)+len(removals) > 0 {
+			if err := ix.ApplyWatchChanges(upserts, removals, touches); err != nil {
+				log.Printf("watch update %q: %v", rel, err)
+				continue
+			}
+		}
+		for _, p := range pages {
+			s.observed[p.Path] = pageStamp(p)
+		}
+		for name := range prior {
+			delete(s.observed, name)
+			changed[name] = true
+		}
+		for _, name := range observedChanged {
+			changed[name] = true
+		}
+		for _, name := range observedTouched {
+			touched[name] = true
+		}
+
+		if directory || len(removals) > 0 || len(pages) == 0 {
+			reconciled = append(reconciled, rel)
+		}
+		// A tree/asset-only notification must never be mistaken for a
+		// changed open page. Folder recreation is always announced;
+		// exact deleted descendants were announced above.
+		if directory || (len(pages) == 0 && len(removals) == 0 &&
+			!strings.EqualFold(filepath.Ext(rel), ".md")) {
+			changed[rel] = true
 		}
 	}
 	s.mu.Unlock()
-
+	keys := func(m map[string]bool) []string {
+		out := make([]string, 0, len(m))
+		for k := range m {
+			out = append(out, k)
+		}
+		sort.Strings(out)
+		return out
+	}
 	if len(changed) > 0 {
-		s.broadcast(map[string]any{"type": "fs", "paths": changed})
+		s.broadcast(map[string]any{"type": "fs", "paths": keys(changed), "workspace": v.Root()})
 	}
 	if len(touched) > 0 {
-		s.broadcast(map[string]any{"type": "touch", "paths": touched})
+		s.broadcast(map[string]any{"type": "touch", "paths": keys(touched), "workspace": v.Root()})
 	}
 }
 
@@ -478,97 +598,11 @@ func (s *Server) applyExternalChanges(v *vault.Vault, rels []string) {
 // leaves behind. They are not pages and never worth announcing.
 func hiddenRel(rel string) bool {
 	for _, part := range strings.Split(rel, "/") {
-		if strings.HasPrefix(part, ".") {
+		if strings.HasPrefix(part, ".") || ignoredDir(part) {
 			return true
 		}
 	}
 	return false
-}
-
-// writtenFile is a file this server just wrote: its bytes, its stamp, and when.
-// The bytes make the record exact — a file that still holds what we put there is
-// ours whatever the clock says, and one that holds anything else is news even if
-// it arrived a moment after we saved. The stamp is part of it because an
-// identical rewrite by another writer (a sync client putting the same bytes
-// back) must not be mistaken for ours: its stamp is different, and the reader's
-// editor deserves to be told the file moved.
-type writtenFile struct {
-	hash    string
-	modTime int64
-	size    int64
-	at      time.Time
-}
-
-func (s *Server) markWritten(paths ...string) {
-	s.mu.RLock()
-	v := s.v
-	s.mu.RUnlock()
-	s.writtenMu.Lock()
-	defer s.writtenMu.Unlock()
-	now := time.Now()
-	for _, p := range paths {
-		if p == "" {
-			continue
-		}
-		rec := writtenFile{at: now}
-		if v != nil {
-			if abs, err := v.Abs(p); err == nil {
-				if raw, err := os.ReadFile(abs); err == nil {
-					rec.hash = vault.HashBytes(raw)
-					if st, err := os.Stat(abs); err == nil {
-						rec.modTime = st.ModTime().UnixMilli()
-						rec.size = st.Size()
-					}
-				}
-			}
-		}
-		s.written[p] = rec
-		// Writing a page bumps the mtime of its folder, which the watcher
-		// reports as a separate change. Mark the folder too so our own writes
-		// don't come back as an external edit.
-		if dir := path.Dir(p); dir != "." && dir != "/" {
-			if _, ok := s.written[dir]; !ok {
-				s.written[dir] = writtenFile{at: now}
-			}
-		}
-	}
-	for p, rec := range s.written {
-		if now.Sub(rec.at) > 10*time.Second {
-			delete(s.written, p)
-		}
-	}
-}
-
-// wroteThis reports whether this is the file we put there ourselves: the same
-// bytes, still carrying the stamp our write gave them.
-func (s *Server) wroteThis(p, hash string, modTime int64) bool {
-	s.writtenMu.Lock()
-	defer s.writtenMu.Unlock()
-	rec, ok := s.written[p]
-	if !ok {
-		return false
-	}
-	if rec.hash == "" || rec.hash != hash || rec.modTime != modTime || time.Since(rec.at) > 10*time.Second {
-		return false
-	}
-	delete(s.written, p)
-	return true
-}
-
-// wroteRecently is for paths with no digest of their own: folders and
-// attachments, where a name is all we have.
-func (s *Server) wroteRecently(p string) bool {
-	s.writtenMu.Lock()
-	defer s.writtenMu.Unlock()
-	rec, ok := s.written[p]
-	if !ok {
-		return false
-	}
-	if rec.hash != "" || time.Since(rec.at) > 1500*time.Millisecond {
-		delete(s.written, p)
-		return false
-	}
-	return true
 }
 
 // ---- SSE ----
@@ -584,6 +618,18 @@ func (s *Server) broadcast(v any) {
 		select {
 		case ch <- b:
 		default:
+			// A slow client needs a verified refresh, not silently dropped
+			// events (which could leave a stale Saved indicator indefinitely).
+			for len(ch) > 0 {
+				select {
+				case <-ch:
+				default:
+				}
+			}
+			select {
+			case ch <- []byte(`{"type":"resync"}`):
+			default:
+			}
 		}
 	}
 }
@@ -640,6 +686,9 @@ func (s *Server) handleFile(w http.ResponseWriter, r *http.Request) {
 	s.mu.RUnlock()
 	if v == nil {
 		http.NotFound(w, r)
+		return
+	}
+	if !workspaceMatches(w, r, v) {
 		return
 	}
 	abs, err := v.FilePath(rel)

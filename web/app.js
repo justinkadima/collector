@@ -1,4 +1,4 @@
-import { api, ApiError, TOKEN, fileUrl } from "./api.js";
+import { api, ApiError, TOKEN, CLIENT, fileUrl, setApiWorkspace, requestHeaders } from "./api.js";
 import { icon } from "./icons.js";
 import { renderMarkdown, renderInline, toggleTask, escapeHtml } from "./markdown.js";
 import {
@@ -44,6 +44,9 @@ const state = {
   editRevision: 0,
   pageEpoch: 0,
   workspaceSwitching: false,
+  workspaceStale: false,
+  externalPending: false,
+  externalRevision: 0,
   backlinks: [],
   expanded: new Set(),
   recentPages: [],
@@ -208,6 +211,8 @@ function onWorkspaceData(data) {
   if (state.workspace !== (data.workspace || "")) state.pendingLinkPlans.clear();
   state.needsWorkspace = !!data.needsWorkspace;
   state.workspace = data.workspace || "";
+  setApiWorkspace(state.workspace);
+  state.workspaceStale = false;
   renderLinkPlanButton();
   state.tree = data.tree || null;
   state.icons = data.icons || {};
@@ -525,6 +530,8 @@ function replacePage(page, backlinks = []) {
   clearTimeout(state.saveTimer);
   state.saveTimer = 0;
   ++state.pageEpoch;
+  state.externalPending = false;
+  state.externalRevision = 0;
   state.page = page;
   pageHistory.reset(page?.body || "");
   state.backlinks = backlinks;
@@ -817,9 +824,9 @@ function renderCrumbs() {
 /* ------------------------------------------------------------------- save */
 
 function updateSaveState(kind) {
-  const map = { saving: "Saving…", saved: "Saved", error: "Not saved", conflict: "Conflict" };
+  const map = { saving: "Saving…", saved: "Saved", error: "Not saved", conflict: "Conflict", workspace: "Workspace changed", checking: "Checking…" };
   el.saveState.textContent = map[kind] || "";
-  el.saveState.style.color = kind === "error" || kind === "conflict" ? "#eb5757" : "";
+  el.saveState.style.color = kind === "error" || kind === "conflict" || kind === "workspace" ? "#eb5757" : "";
 }
 
 function scheduleSave(delay = 650, undoGroup = null) {
@@ -828,7 +835,7 @@ function scheduleSave(delay = 650, undoGroup = null) {
   else pageHistory.record(body, undoGroup);
   ++state.editRevision;
   state.dirty = true;
-  if (!state.conflict) updateSaveState("saving");
+  if (!state.conflict && !state.workspaceStale) updateSaveState("saving");
   clearTimeout(state.saveTimer);
   state.saveTimer = setTimeout(() => savePage(), delay);
 }
@@ -897,6 +904,7 @@ async function provedQuiet(path, epoch) {
  * because an earlier generation was acknowledged.
  */
 function savePage({ force = false } = {}) {
+  if (state.workspaceStale) return Promise.resolve(false);
   if (state.relocationPromise) {
     const pending=state.relocationPromise, epoch=state.pageEpoch;
     return pending.then(() => {
@@ -975,6 +983,7 @@ async function saveDatabaseView(path, patch) {
     return await pending;
   } finally {
     if (state.viewPromise === pending) state.viewPromise = null;
+    if (state.externalPending) checkObservedPage();
   }
 }
 
@@ -1008,6 +1017,14 @@ async function drainSaves(force) {
       };
       state.savedFields = acknowledged;
       state.dirty = newer;
+      // An independent writer can change the file after our write completes
+      // but before its HTTP response reaches this tab. An event during that
+      // interval is not settled by the older response.
+      if (state.workspaceStale) return false;
+      if (state.externalPending) {
+        updateSaveState("checking");
+        if (!(await verifyAcknowledgedPage(epoch, res.page.path))) return false;
+      }
       state.conflict = false;
       hideBanner();
       state.backlinks = res.backlinks || [];
@@ -1038,7 +1055,9 @@ async function drainSaves(force) {
     } catch (err) {
       if (!sameSession(epoch, prevPath)) return false;
       state.dirty = true;
-      if (err instanceof ApiError && err.code === "conflict") {
+      if (err instanceof ApiError && err.code === "workspace_changed") {
+        showWorkspaceChanged();
+      } else if (err instanceof ApiError && err.code === "conflict") {
         if (!retried && !force && (await provedQuiet(prevPath, epoch))) {
           retried = true;
           continue;
@@ -1232,17 +1251,19 @@ function bindChrome() {
   });
 
   window.addEventListener("beforeunload", (e) => {
-    if (state.dirty || state.saving || state.viewPromise) {
+    if (state.dirty || state.saving || state.viewPromise || state.relocationPromise) {
       // A closing browser cannot promise delivery of an asynchronous PUT.
       // Warn before discarding; never race a pending save with a stale stamp.
       e.preventDefault();
       e.returnValue = "";
     }
-    if (state.dirty && state.page && !state.saving && !state.viewPromise && !state.conflict) {
+  });
+  window.addEventListener("pagehide", (event) => {
+    if (!event.persisted && state.dirty && state.page && !state.saving && !state.viewPromise && !state.relocationPromise && !state.conflict && !state.workspaceStale) {
       try {
         fetch(`/api/page?t=${encodeURIComponent(TOKEN)}`, {
           method: "PUT",
-          headers: { "Content-Type": "application/json" },
+          headers: { "Content-Type": "application/json", ...requestHeaders() },
           body: JSON.stringify(currentPayload(false)),
           keepalive: true,
         });
@@ -2232,7 +2253,7 @@ async function dropFiles(files, target) {
     try {
       const res = await fetch(`/api/upload?${qs}`, {
         method: "POST",
-        headers: { "X-Collector-Token": TOKEN },
+        headers: requestHeaders(),
         body: file,
       });
       const data = await res.json();
@@ -3339,7 +3360,7 @@ function bindShortcuts() {
       e.preventDefault();
       finishActiveCell();
       if (state.page && (state.dirty || state.saving)) savePage();
-      else if (!state.conflict) updateSaveState("saved");
+      else if (!state.conflict && !state.workspaceStale && !state.externalPending) updateSaveState("saved");
       return;
     }
     if (e.key === "Escape") {
@@ -3360,8 +3381,20 @@ function connectEvents() {
       } catch {
         return;
       }
-      if (data.type === "fs") onExternalChange(data.paths || []);
+      if (data.origin === CLIENT) return;
+      if (data.type === "resync") { resyncWindow(); return; }
+      if (data.type === "workspace") {
+        if (state.workspace && data.workspace !== state.workspace && !state.workspaceSwitching) showWorkspaceChanged();
+        return;
+      }
+      if (data.workspace && data.workspace !== state.workspace) return;
+      if (data.type === "fs") onExternalChange(data.paths || [], data.subtrees || []);
       else if (data.type === "touch") onTouched(data.paths || []);
+    };
+    let connected = false;
+    es.onopen = () => {
+      if (connected) resyncWindow();
+      connected = true;
     };
     es.onerror = () => {
       /* EventSource reconnects on its own */
@@ -3369,6 +3402,23 @@ function connectEvents() {
   } catch {
     /* ignore */
   }
+}
+
+async function resyncWindow() {
+  if (!state.workspace || state.workspaceSwitching || state.workspaceStale) return;
+  const workspace=state.workspace;
+  try {
+    const data=await api("/api/bootstrap");
+    if (state.workspace!==workspace || state.workspaceSwitching) return;
+    if (data.workspace!==workspace) {showWorkspaceChanged();return;}
+    refreshTree();
+    refreshCalendar();
+    if (state.page) {
+      state.externalPending=true;
+      ++state.externalRevision;
+      checkObservedPage();
+    }
+  } catch { /* the next reconnect or guarded save retries */ }
 }
 
 let treeRefreshTimer = 0;
@@ -3406,39 +3456,119 @@ function onTouched(paths) {
     }
   }, 60);
 }
-function onExternalChange(paths) {
+// A stale browser tab must not silently adopt another tab's workspace.
+function showWorkspaceChanged() {
   if (!state.workspace) return;
+  state.workspaceStale = true;
+  clearTimeout(state.saveTimer);
+  updateSaveState("workspace");
+  el.banner.classList.remove("hidden");
+  el.banner.innerHTML = `<span>Another window changed the workspace. Your edits are still here.</span><span class="spacer"></span>
+    <button data-act="reopen">Reopen original workspace</button>`;
+  el.banner.querySelector('[data-act="reopen"]').onclick = async () => {
+    const workspace = state.workspace;
+    try {
+      const data = await api("/api/workspace", {method:"POST", body:{path:workspace}});
+      if (state.workspace !== workspace || data.workspace !== workspace) return;
+      onWorkspaceData(data);
+      renderTree();
+      if (state.page) {
+        state.externalPending = true;
+        ++state.externalRevision;
+        await checkObservedPage();
+        if (state.workspaceStale || state.conflict) return;
+      }
+      hideBanner();
+      if (state.dirty) await savePage();
+      else updateSaveState("");
+    } catch (err) { toast(err.message,"error"); }
+  };
+}
+
+function exactAcknowledgement(data) {
+  return state.page?.revision
+    ? state.page.revision === data.page.revision
+    : sameFields(editableFields(data.page), state.savedFields);
+}
+
+// Called by the save queue after acknowledging a write, before claiming
+// Saved, if a different writer notified us while that request was in flight.
+async function verifyAcknowledgedPage(epoch, path) {
+  for (;;) {
+    const observed = state.externalRevision;
+    try {
+      const data = await api("/api/page?path=" + encodeURIComponent(path));
+      if (!sameSession(epoch,path) || state.workspaceStale) return false;
+      if (!exactAcknowledgement(data)) { showConflict(); return false; }
+      state.page.modTime = data.page.modTime;
+      state.page.size = data.page.size;
+      if (observed === state.externalRevision) {
+        state.externalPending = false;
+        return true;
+      }
+    } catch (err) {
+      if (!sameSession(epoch,path)) return false;
+      if (err instanceof ApiError && err.code === "workspace_changed") showWorkspaceChanged();
+      else showConflict();
+      return false;
+    }
+  }
+}
+
+async function checkObservedPage() {
+  const path = state.page?.path, epoch = state.pageEpoch;
+  if (!path || state.workspaceStale || state.saving || state.viewPromise || state.relocationPromise) return;
+  const observed = state.externalRevision, edit = state.editRevision;
+  try {
+    const data = await api("/api/page?path=" + encodeURIComponent(path));
+    if (!sameSession(epoch,path) || state.workspaceStale || state.saving || state.viewPromise) return;
+    if (observed !== state.externalRevision || edit !== state.editRevision) {
+      return checkObservedPage();
+    }
+    state.externalPending = false;
+    if (exactAcknowledgement(data)) {
+      // Duplicate own-write notification or identical sync touch: never
+      // rerender or disturb a newer dirty body/caret.
+      state.page.modTime = data.page.modTime;
+      state.page.size = data.page.size;
+      if (state.conflict) showConflict();
+      return;
+    }
+    if (state.dirty || state.conflict || blocks?.isEditing?.() || $(".cell-editing")) {
+      showConflict();
+      return;
+    }
+    const keepScroll = el.scroller.scrollTop;
+    replacePage(data.page, data.backlinks || []);
+    renderPage();
+    el.scroller.scrollTop = keepScroll;
+    updateSaveState("");
+    toast("Reloaded from disk");
+  } catch (err) {
+    if (!sameSession(epoch,path)) return;
+    if (err instanceof ApiError && err.code === "workspace_changed") showWorkspaceChanged();
+    else showConflict(); // missing/unreadable original; keep the displayed text
+  }
+}
+
+function onExternalChange(paths, subtrees = []) {
+  if (!state.workspace || state.workspaceStale) return;
   refreshCalendar();
   clearTimeout(treeRefreshTimer);
   treeRefreshTimer = setTimeout(() => refreshTree(), 120);
   if (state.db && state.page?.type === "database") {
     const src = state.db.source ? state.db.source + "/" : "";
-    if (!src || paths.some((p) => p === state.page.path || p.startsWith(src))) {
+    if (!src || paths.some((p) => p === state.page.path || p.startsWith(src)) ||
+        subtrees.some(p=>src.startsWith(p+"/"))) {
       clearTimeout(dbRefreshTimer);
       dbRefreshTimer = setTimeout(() => state.db?._refresh?.(), 180);
     }
   }
   const cur = state.page?.path;
-  if (!cur) return;
-  if (paths.includes(cur)) {
-    // A file changing under an open caret is a question, not an order. Reload
-    // would put the reader's sentence on the floor, so ask: the banner keeps
-    // both versions and lets the person decide.
-    if (state.dirty || state.saving || state.viewPromise || blocks?.isEditing?.() || $(".cell-editing")) {
-      showConflict();
-    } else {
-      reloadFromDisk();
-    }
-    return;
-  }
-  if (paths.some((p) => cur.startsWith(p + "/"))) {
-    // A folder changing is not this page changing: something else inside it was
-    // written, or the folder's own stamp moved. The tree is already refreshing;
-    // re-opening the page would throw away a caret, a scroll position and an
-    // editor on the strength of a sibling file.
-    return;
-  }
-  if (state.page && paths.includes(state.page.path)) return;
+  if (!cur || (!paths.includes(cur) && !subtrees.some(p=>cur.startsWith(p+"/")))) return;
+  state.externalPending = true;
+  ++state.externalRevision;
+  checkObservedPage();
 }
 
 /* --------------------------------------------------------------- calendar */

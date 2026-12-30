@@ -34,6 +34,7 @@ func (s *Server) handleOpenWorkspace(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error(), "code": "open_failed"})
 		return
 	}
+	s.broadcast(map[string]any{"type": "workspace", "workspace": out.Workspace, "origin": r.Header.Get("X-Collector-Client")})
 	writeJSON(w, http.StatusOK, out)
 }
 
@@ -41,6 +42,9 @@ func (s *Server) handleTree(w http.ResponseWriter, r *http.Request) {
 	s.mu.RLock()
 	v, ix := s.v, s.idx
 	s.mu.RUnlock()
+	if !workspaceMatches(w, r, v) {
+		return
+	}
 	if v == nil {
 		writeJSON(w, http.StatusOK, map[string]any{"tree": nil})
 		return
@@ -64,6 +68,9 @@ func (s *Server) handleGetPage(w http.ResponseWriter, r *http.Request) {
 	s.mu.RLock()
 	v, ix := s.v, s.idx
 	s.mu.RUnlock()
+	if !workspaceMatches(w, r, v) {
+		return
+	}
 	if v == nil {
 		writeErr(w, vault.ErrNotFound)
 		return
@@ -92,6 +99,9 @@ func (s *Server) handleSavePage(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	v, ix := s.v, s.idx
 	s.mu.Unlock()
+	if !workspaceMatches(w, r, v) {
+		return
+	}
 	if v == nil {
 		writeErr(w, vault.ErrNotFound)
 		return
@@ -133,7 +143,17 @@ func (s *Server) handleSavePage(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	s.markWritten(old, p.Path)
+	paths := []string{p.Path}
+	if old != p.Path {
+		paths = append(paths, old)
+	}
+	var subtrees []string
+	for _, move := range moves {
+		if move.Directory {
+			subtrees = append(subtrees, move.From)
+		}
+	}
+	s.notifyFS(r, v, paths, subtrees)
 	out := map[string]any{"page": p, "renamed": old != p.Path, "prevPath": old, "backlinks": s.backlinks(p)}
 	if warning != "" {
 		out["linkWarning"] = warning
@@ -169,6 +189,9 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	v, ix := s.v, s.idx
 	s.mu.Unlock()
+	if !workspaceMatches(w, r, v) {
+		return
+	}
 	if v == nil {
 		writeErr(w, vault.ErrNotFound)
 		return
@@ -199,9 +222,7 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 	if ix != nil && in.Kind != "folder" {
 		_ = ix.Upsert(p)
 	}
-	if in.Kind != "folder" {
-		s.markWritten(p.Path)
-	}
+	s.notifyFS(r, v, []string{p.Path}, nil)
 	writeJSON(w, http.StatusOK, map[string]any{"page": p})
 }
 
@@ -219,6 +240,9 @@ func (s *Server) handleRename(w http.ResponseWriter, r *http.Request) {
 	s.mu.RLock()
 	v, ix := s.v, s.idx
 	s.mu.RUnlock()
+	if !workspaceMatches(w, r, v) {
+		return
+	}
 	if v == nil {
 		writeErr(w, vault.ErrNotFound)
 		return
@@ -252,7 +276,6 @@ func (s *Server) handleRename(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	s.markWritten(rel, p.Path)
 	if ix != nil {
 		if isDir || len(moves) > 1 {
 			s.reindexAll(v, ix)
@@ -261,6 +284,13 @@ func (s *Server) handleRename(w http.ResponseWriter, r *http.Request) {
 			_ = ix.Upsert(p)
 		}
 	}
+	var subtrees []string
+	for _, move := range moves {
+		if move.Directory {
+			subtrees = append(subtrees, move.From)
+		}
+	}
+	s.notifyFS(r, v, []string{rel, p.Path}, subtrees)
 	out := map[string]any{"page": p, "isDir": isDir, "prevPath": rel, "moves": moves}
 	if warning != "" {
 		out["linkWarning"] = warning
@@ -283,6 +313,9 @@ func (s *Server) handleMove(w http.ResponseWriter, r *http.Request) {
 	s.mu.RLock()
 	v, ix := s.v, s.idx
 	s.mu.RUnlock()
+	if !workspaceMatches(w, r, v) {
+		return
+	}
 	if v == nil {
 		writeErr(w, vault.ErrNotFound)
 		return
@@ -303,7 +336,6 @@ func (s *Server) handleMove(w http.ResponseWriter, r *http.Request) {
 	if rel != p.Path {
 		moves = append(moves, vault.Relocation{From: rel, To: p.Path, Directory: isDir})
 	}
-	s.markWritten(rel, p.Path)
 	if ix != nil {
 		if isDir {
 			s.reindexAll(v, ix)
@@ -312,6 +344,13 @@ func (s *Server) handleMove(w http.ResponseWriter, r *http.Request) {
 			_ = ix.Upsert(p)
 		}
 	}
+	var subtrees []string
+	for _, move := range moves {
+		if move.Directory {
+			subtrees = append(subtrees, move.From)
+		}
+	}
+	s.notifyFS(r, v, []string{rel, p.Path}, subtrees)
 	out := map[string]any{"page": p, "isDir": isDir, "prevPath": rel, "moves": moves}
 	s.addRelocationPreview(out, v, snapshot, moves, p.Path)
 	writeJSON(w, http.StatusOK, out)
@@ -333,6 +372,9 @@ func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	v, ix := s.v, s.idx
 	s.mu.Unlock()
+	if !workspaceMatches(w, r, v) {
+		return
+	}
 	if v == nil {
 		writeErr(w, vault.ErrNotFound)
 		return
@@ -347,7 +389,6 @@ func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
-	s.markWritten(rel)
 	if ix != nil {
 		if isDir {
 			s.reindexAll(v, ix)
@@ -355,6 +396,11 @@ func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
 			_ = ix.Remove(rel)
 		}
 	}
+	var subtrees []string
+	if isDir {
+		subtrees = []string{rel}
+	}
+	s.notifyFS(r, v, []string{rel}, subtrees)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "isDir": isDir})
 }
 
@@ -415,7 +461,7 @@ func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.mu.RUnlock()
-	s.broadcast(map[string]any{"type": "fs", "paths": []string{entry.Path}})
+	s.notifyFS(r, v, []string{entry.Path}, nil)
 	writeJSON(w, http.StatusOK, out)
 }
 
@@ -493,6 +539,9 @@ func (s *Server) handleBacklinks(w http.ResponseWriter, r *http.Request) {
 	s.mu.RLock()
 	v, ix := s.v, s.idx
 	s.mu.RUnlock()
+	if !workspaceMatches(w, r, v) {
+		return
+	}
 	if v == nil || ix == nil {
 		writeJSON(w, http.StatusOK, map[string]any{"backlinks": []index.LinkRef{}})
 		return
@@ -514,6 +563,9 @@ func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request) {
 	s.mu.RLock()
 	v := s.v
 	s.mu.RUnlock()
+	if !workspaceMatches(w, r, v) {
+		return
+	}
 	if v == nil {
 		writeJSON(w, http.StatusOK, map[string]any{"found": false, "status": "missing"})
 		return
@@ -531,6 +583,9 @@ func (s *Server) handleLinkDiagnostics(w http.ResponseWriter, r *http.Request) {
 	s.mu.RLock()
 	v := s.v
 	s.mu.RUnlock()
+	if !workspaceMatches(w, r, v) {
+		return
+	}
 	if v == nil {
 		writeErr(w, vault.ErrNotFound)
 		return
@@ -614,6 +669,9 @@ func (s *Server) handleGetDB(w http.ResponseWriter, r *http.Request) {
 	s.mu.RLock()
 	v := s.v
 	s.mu.RUnlock()
+	if !workspaceMatches(w, r, v) {
+		return
+	}
 	if v == nil {
 		writeErr(w, vault.ErrNotFound)
 		return
@@ -647,6 +705,9 @@ func (s *Server) handleSetView(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	v, ix := s.v, s.idx
 	s.mu.Unlock()
+	if !workspaceMatches(w, r, v) {
+		return
+	}
 	if v == nil {
 		writeErr(w, vault.ErrNotFound)
 		return
@@ -693,7 +754,7 @@ func (s *Server) handleSetView(w http.ResponseWriter, r *http.Request) {
 	if ix != nil {
 		_ = ix.Upsert(p)
 	}
-	s.markWritten(rel)
+	s.notifyFS(r, v, []string{rel}, nil)
 	writeJSON(w, http.StatusOK, map[string]any{"database": db, "page": p})
 }
 
@@ -711,6 +772,9 @@ func (s *Server) handleSetProp(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	v, ix := s.v, s.idx
 	s.mu.Unlock()
+	if !workspaceMatches(w, r, v) {
+		return
+	}
 	if v == nil {
 		writeErr(w, vault.ErrNotFound)
 		return
@@ -723,7 +787,7 @@ func (s *Server) handleSetProp(w http.ResponseWriter, r *http.Request) {
 	if ix != nil {
 		_ = ix.Upsert(p)
 	}
-	s.markWritten(rel)
+	s.notifyFS(r, v, []string{rel}, nil)
 	writeJSON(w, http.StatusOK, map[string]any{"page": p})
 }
 
@@ -741,6 +805,9 @@ func (s *Server) handleAddRow(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	v, ix := s.v, s.idx
 	s.mu.Unlock()
+	if !workspaceMatches(w, r, v) {
+		return
+	}
 	if v == nil {
 		writeErr(w, vault.ErrNotFound)
 		return
@@ -753,6 +820,6 @@ func (s *Server) handleAddRow(w http.ResponseWriter, r *http.Request) {
 	if ix != nil {
 		_ = ix.Upsert(p)
 	}
-	s.markWritten(p.Path)
+	s.notifyFS(r, v, []string{p.Path}, nil)
 	writeJSON(w, http.StatusOK, map[string]any{"page": p})
 }
