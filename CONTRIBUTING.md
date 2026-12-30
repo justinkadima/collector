@@ -34,6 +34,21 @@ for f in web/*.js; do node --check "$f"; done
 CI runs exactly this on macOS, Linux and Windows. If it is green there, it is
 green here.
 
+For changes to saves, the optional real-browser regression suite runs the
+built executable with isolated temporary vaults; it never uses your own
+workspace. It requires Python Playwright only for development:
+
+```sh
+python3 -m pip install playwright
+python3 -m playwright install chromium
+CGO_ENABLED=0 go build -o collector .
+python3 scripts/test-save-queue.py ./collector
+```
+
+It exercises delayed acknowledgements, navigation, failed writes, title/icon
+changes, renames, workspace switches and metadata conflicts. Use
+`--chromium /path/to/chromium` to select an existing browser.
+
 ## How to send a change
 
 - **One behaviour per commit.** The log is documentation; a commit message says

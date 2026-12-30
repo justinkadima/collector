@@ -27,13 +27,17 @@ const state = {
   icons: {},
   theme: "light",
   page: null,
-  // What the file holds as far as we know: the last body we read or wrote. A
-  // conflict that finds it unchanged is not a conflict, only a moved stamp.
-  savedBody: "",
+  // The editable fields last acknowledged by the disk. A write in flight
+  // must never acknowledge a newer edit or a different page's editor.
+  savedFields: null,
   dirty: false,
+  conflict: false,
   saving: false,
-  saveAgain: false,
+  savePromise: null,
   saveTimer: 0,
+  editRevision: 0,
+  pageEpoch: 0,
+  workspaceSwitching: false,
   backlinks: [],
   expanded: new Set(),
   recentPages: [],
@@ -224,7 +228,7 @@ function onWorkspaceData(data) {
   renderCrumbs();
   const fromHash = hashPath();
   const target = fromHash || state.recentPages[0]?.path;
-  if (target) openPage(target, { force: true });
+  if (target) openPage(target);
   else showEmpty();
 }
 
@@ -348,15 +352,24 @@ async function pickFolder() {
 }
 
 async function openWorkspace(path) {
+  if (state.workspaceSwitching) return;
+  state.workspaceSwitching = true;
+  // No edit may be made against the old workspace while the server switches.
+  ++state.openSeq;
+  el.page.inert = true;
   try {
+    if (!(await flushPendingSave())) return;
     const data = await api("/api/workspace", { method: "POST", body: { path } });
-    state.page = null;
-    state.dirty = false;
+    replacePage(null);
     state.expanded = new Set();
+    state.workspaceSwitching = false;
     onWorkspaceData(data);
     toast(`Opened ${baseName(data.workspace)}`);
   } catch (err) {
     toast(err.message, "error");
+  } finally {
+    state.workspaceSwitching = false;
+    el.page.inert = false;
   }
 }
 
@@ -500,56 +513,82 @@ function markActiveRow() {
 
 /* -------------------------------------------------------------- open page */
 
-async function openPage(path, { force = false, line = null } = {}) {
-  if (!path) return;
-  if (state.dirty && !force) {
-    await savePage();
-  }
+// All page replacements (including new-page opens) start with a clean editor
+// session. A delayed response from a former session cannot update this one.
+function replacePage(page, backlinks = []) {
+  clearTimeout(state.saveTimer);
+  state.saveTimer = 0;
+  ++state.pageEpoch;
+  state.page = page;
+  state.backlinks = backlinks;
+  state.savedFields = page ? editableFields(page) : null;
+  state.dirty = false;
+  state.conflict = false;
+  hideBanner();
+}
+
+async function openPage(path, { line = null } = {}) {
+  if (!path || state.workspaceSwitching) return false;
   const seq = ++state.openSeq;
+  const wasCurrent = state.page?.path === path;
+  // "Await" means the acknowledged write AND any edits made during it.
+  // A failure leaves the old editor intact, rather than opening another page.
+  if (!(await flushPendingSave()) || seq !== state.openSeq) return false;
+  if (wasCurrent && state.page) {
+    // Clicking the current page need not reload its active editor. A title
+    // save may have changed its path while navigating here.
+    if (line != null) revealLine(line);
+    return true;
+  }
   try {
     const data = await api("/api/page?path=" + encodeURIComponent(path));
-    if (seq !== state.openSeq) return;
-    state.page = data.page;
-    state.backlinks = data.backlinks || [];
-    state.savedBody = data.page.body; // what the file holds, for proving a conflict
-    state.dirty = false;
-    state.conflict = false;
-    hideBanner();
-    state.saveTimer && clearTimeout(state.saveTimer);
-    state.saveTimer = 0;
+    if (seq !== state.openSeq || state.workspaceSwitching) return false;
+    // Typing can continue while the GET is pending. Drain those edits too.
+    if (!(await flushPendingSave()) || seq !== state.openSeq || state.workspaceSwitching) return false;
+    replacePage(data.page, data.backlinks || []);
     renderPage();
     markActiveRow();
     history.replaceState(null, "", "#" + encodeURI(data.page.path));
     el.scroller.scrollTop = 0;
     if (line != null) revealLine(line);
     updateSaveState("");
+    return true;
   } catch (err) {
+    if (seq !== state.openSeq) return false;
     if (err instanceof ApiError && err.code === "not_found") {
       toast("That page no longer exists", "error");
       await refreshTree();
-      showEmpty();
+      if (!state.page) showEmpty();
     } else {
       toast(err.message, "error");
     }
+    return false;
   }
 }
 
-async function reloadFromDisk() {
-  if (!state.page) return;
+async function reloadFromDisk({ discard = false } = {}) {
+  if (!state.page || state.saving) return false;
+  const epoch = state.pageEpoch;
+  const revision = state.editRevision;
+  const seq = state.openSeq;
+  const path = state.page.path;
   const keepScroll = el.scroller.scrollTop;
   try {
-    const data = await api("/api/page?path=" + encodeURIComponent(state.page.path));
-    state.page = data.page;
-    state.backlinks = data.backlinks || [];
-    state.savedBody = data.page.body;
-    state.dirty = false;
-    state.conflict = false;
-    hideBanner();
+    const data = await api("/api/page?path=" + encodeURIComponent(path));
+    // An explicit Reload discards the edits that existed when it was clicked,
+    // not new keystrokes or another page opened while the GET was in flight.
+    if (epoch !== state.pageEpoch || seq !== state.openSeq ||
+        revision !== state.editRevision || state.saving ||
+        (!discard && (state.dirty || blocks?.isEditing?.()))) return false;
+    replacePage(data.page, data.backlinks || []);
     renderPage();
     el.scroller.scrollTop = keepScroll;
+    updateSaveState("");
     toast("Reloaded from disk");
+    return true;
   } catch (err) {
     toast(err.message, "error");
+    return false;
   }
 }
 
@@ -775,36 +814,51 @@ function updateSaveState(kind) {
 }
 
 function scheduleSave(delay = 650) {
+  ++state.editRevision;
   state.dirty = true;
-  updateSaveState("saving");
+  if (!state.conflict) updateSaveState("saving");
   clearTimeout(state.saveTimer);
   state.saveTimer = setTimeout(() => savePage(), delay);
 }
 
-function currentPayload(force) {
-  const p = state.page;
+// These are the fields a PUT may replace. Clone tags so the payload remains
+// an immutable snapshot even when the editor changes during the request.
+function editableFields(p) {
   return {
-    path: p.path,
     title: p.title || "",
     icon: p.icon || "",
-    tags: p.tags || [],
+    tags: [...(p.tags || [])],
     body: p.body || "",
-    expectMod: force ? 0 : p.modTime,
   };
 }
 
+function sameTags(a, b) {
+  return a.length === b.length && a.every((tag, i) => tag === b[i]);
+}
+
+function sameFields(a, b) {
+  return a && b && a.title === b.title && a.icon === b.icon &&
+    a.body === b.body && sameTags(a.tags, b.tags);
+}
+
+function currentPayload(force) {
+  const p = state.page;
+  return { path: p.path, ...editableFields(p), expectMod: force ? 0 : p.modTime };
+}
+
+function sameSession(epoch, path) {
+  return state.pageEpoch === epoch && state.page?.path === path;
+}
+
 /**
- * Ask the disk whether a conflict is real. It is not, if the file still holds
- * exactly what we last read or wrote: only the stamp our next write is checked
- * against has moved, and taking the new one costs nobody anything. Answers true
- * when it has been settled quietly, false when a person has to decide.
+ * A touch is quiet only when every editable field still matches the last
+ * acknowledged page. The body alone cannot distinguish a metadata edit.
  */
-async function provedQuiet(path) {
-  if (!state.page || state.page.path !== path) return false;
+async function provedQuiet(path, epoch) {
+  if (!sameSession(epoch, path)) return false;
   try {
     const data = await api("/api/page?path=" + encodeURIComponent(path));
-    if (!state.page || state.page.path !== path) return false;
-    if (data.page.body !== state.savedBody) return false;
+    if (!sameSession(epoch, path) || !sameFields(editableFields(data.page), state.savedFields)) return false;
     state.page.modTime = data.page.modTime;
     state.page.size = data.page.size;
     return true;
@@ -813,40 +867,82 @@ async function provedQuiet(path) {
   }
 }
 
-async function savePage({ force = false, retried = false } = {}) {
-  if (!state.page) return;
-  if (state.saving) {
-    state.saveAgain = true;
-    return;
+/**
+ * A single promise represents the entire save queue. Every caller, including
+ * navigation, waits for the same drain. No page can be reported as saved merely
+ * because an earlier generation was acknowledged.
+ */
+function savePage({ force = false } = {}) {
+  if (state.savePromise) {
+    // Keep my version is an explicit decision. If a write is still finishing,
+    // apply that decision only to the same editor session and only if necessary.
+    if (force) {
+      const epoch = state.pageEpoch;
+      return state.savePromise.then((ok) =>
+        !ok && state.pageEpoch === epoch ? savePage({ force: true }) : ok);
+    }
+    return state.savePromise;
   }
-  clearTimeout(state.saveTimer);
-  state.saveTimer = 0;
+  if (!state.page || (!state.dirty && !force)) return Promise.resolve(true);
+  if (state.conflict && !force) return Promise.resolve(false);
   state.saving = true;
-  const payload = currentPayload(force);
-  const prevPath = payload.path;
-  try {
-    const res = await api("/api/page", { method: "PUT", body: payload });
-    // A newer page may have been opened while this request was in flight.
-    if (state.page && state.page.path === prevPath) {
+  state.savePromise = drainSaves(force).finally(() => {
+    state.saving = false;
+    state.savePromise = null;
+  });
+  return state.savePromise;
+}
+
+async function flushPendingSave() {
+  if (!state.page) return true;
+  if (!(await savePage())) return false;
+  // A microtask may have queued another edit as the previous drain finished.
+  if (state.dirty) return flushPendingSave();
+  return true;
+}
+
+async function drainSaves(force) {
+  const epoch = state.pageEpoch;
+  let retried = false;
+  while (state.page && state.pageEpoch === epoch && (state.dirty || force)) {
+    clearTimeout(state.saveTimer);
+    state.saveTimer = 0;
+    if (state.conflict && !force) return false;
+    updateSaveState("saving");
+    const payload = currentPayload(force);
+    const prevPath = payload.path;
+    try {
+      const res = await api("/api/page", { method: "PUT", body: payload });
+      if (!sameSession(epoch, prevPath)) return false;
+
+      // Only adopt acknowledged metadata if it was not changed since this
+      // request was sent. Keep the current body (including cursor-sensitive
+      // whitespace) while using the server's new path and modification time.
+      const local = editableFields(state.page);
+      const acknowledged = editableFields(res.page);
+      const newer = !sameFields(local, payload);
       state.page = {
         ...state.page,
         ...res.page,
-        body: state.page.body,
+        body: local.body,
+        title: local.title !== payload.title ? local.title : res.page.title,
+        icon: local.icon !== payload.icon ? local.icon : res.page.icon,
+        tags: !sameTags(local.tags, payload.tags) ? local.tags : res.page.tags,
       };
+      state.savedFields = acknowledged;
+      state.dirty = newer;
+      state.conflict = false;
+      hideBanner();
+      state.backlinks = res.backlinks || [];
       if (res.renamed) {
         history.replaceState(null, "", "#" + encodeURI(res.page.path));
-        await refreshTree();
+        refreshTree();
         if (state.db && state.page.type === "database") {
           state.db.path = res.page.path;
           state.db._refresh?.();
         }
       }
-      state.backlinks = res.backlinks || [];
-      state.savedBody = payload.body;
-      state.dirty = false;
-      state.conflict = false;
-      hideBanner();
-      updateSaveState("saved");
+      updateSaveState(newer ? "saving" : "saved");
       renderMeta();
       renderBacklinks();
       renderCrumbs();
@@ -857,39 +953,41 @@ async function savePage({ force = false, retried = false } = {}) {
       ].slice(0, 10);
       renderSideRecent();
       refreshCalendar();
-    }
-  } catch (err) {
-    if (err instanceof ApiError && err.code === "conflict") {
-      // Not every conflict is one. A file can be rewritten with the bytes it
-      // already had — by a sync client, by an editor that saved nothing — and
-      // then the only thing that moved is the stamp our next write is checked
-      // against. If the file still holds what we last put there, nothing of
-      // anyone's is at stake: take the new stamp and write again.
-      if (!retried && (await provedQuiet(prevPath))) {
-        setTimeout(() => savePage({ retried: true }), 0);
-        return;
+      // A subsequent write must use the newly acknowledged path and stamp,
+      // never the old force flag or revision.
+      force = false;
+      retried = false;
+    } catch (err) {
+      if (!sameSession(epoch, prevPath)) return false;
+      state.dirty = true;
+      if (err instanceof ApiError && err.code === "conflict") {
+        if (!retried && !force && (await provedQuiet(prevPath, epoch))) {
+          retried = true;
+          continue;
+        }
+        showConflict();
+      } else {
+        updateSaveState("error");
+        toast(err.message, "error");
       }
-      updateSaveState("conflict");
-      showConflict();
-    } else {
-      updateSaveState("error");
-      toast(err.message, "error");
-    }
-  } finally {
-    state.saving = false;
-    if (state.saveAgain) {
-      state.saveAgain = false;
-      if (state.dirty) savePage();
+      // Do not spin or discard anything after failure. A later explicit save
+      // (or edit, for transient errors) can retry the current editor contents.
+      clearTimeout(state.saveTimer);
+      state.saveTimer = 0;
+      return false;
     }
   }
+  return state.pageEpoch === epoch && !state.dirty;
 }
 
 function showConflict() {
+  state.conflict = true;
+  updateSaveState("conflict");
   el.banner.classList.remove("hidden");
   el.banner.innerHTML = `<span>This file was changed on disk.</span><span class="spacer"></span>
     <button data-act="reload">Reload file</button>
     <button data-act="keep">Keep my version</button>`;
-  el.banner.querySelector('[data-act="reload"]').onclick = () => reloadFromDisk();
+  el.banner.querySelector('[data-act="reload"]').onclick = () => reloadFromDisk({ discard: true });
   el.banner.querySelector('[data-act="keep"]').onclick = () => savePage({ force: true });
 }
 
@@ -972,8 +1070,11 @@ function bindChrome() {
     if (!row) return;
     e.preventDefault();
     row.classList.remove("drop-target");
-    const src = e.dataTransfer.getData("text/collector-path");
+    let src = e.dataTransfer.getData("text/collector-path");
     if (!src) return;
+    const wasCurrent = state.page?.path === src;
+    if (!(await flushPendingSave())) return;
+    if (wasCurrent && state.page) src = state.page.path;
     try {
       const res = await api("/api/move", { method: "POST", body: { path: src, dir: row.dataset.path } });
       state.expanded.add(row.dataset.path);
@@ -1012,7 +1113,10 @@ function bindChrome() {
     if (!state.page) return;
     if (!el.title.textContent.trim()) {
       el.title.textContent = "Untitled";
-      state.page.title = "Untitled";
+      if (state.page.title !== "Untitled") {
+        state.page.title = "Untitled";
+        scheduleSave();
+      }
     }
     if (state.dirty) savePage();
   });
@@ -1052,8 +1156,14 @@ function bindChrome() {
     if (linker.open) closeLinker();
   });
 
-  window.addEventListener("beforeunload", () => {
-    if (state.dirty && state.page) {
+  window.addEventListener("beforeunload", (e) => {
+    if (state.dirty || state.saving) {
+      // A closing browser cannot promise delivery of an asynchronous PUT.
+      // Warn before discarding; never race a pending save with a stale stamp.
+      e.preventDefault();
+      e.returnValue = "";
+    }
+    if (state.dirty && state.page && !state.saving && !state.conflict) {
       try {
         fetch(`/api/page?t=${encodeURIComponent(TOKEN)}`, {
           method: "PUT",
@@ -2031,14 +2141,14 @@ async function createPage(title = "") {
     state.db._newRow?.();
     return;
   }
+  if (!(await flushPendingSave())) return;
   try {
     const dir = currentDir();
     const res = await api("/api/page", { method: "POST", body: { dir, title, kind: "page" } });
     if (dir) state.expanded.add(dir);
     saveExpanded();
     await refreshTree();
-    await openPage(res.page.path, { force: true });
-    focusTitle(true);
+    if (await openPage(res.page.path)) focusTitle(true);
   } catch (err) {
     toast(err.message, "error");
   }
@@ -2049,14 +2159,14 @@ async function createDatabase(title = "") {
     await pickFolder();
     return;
   }
+  if (!(await flushPendingSave())) return;
   try {
     const dir = currentDir();
     const res = await api("/api/page", { method: "POST", body: { dir, title, kind: "database" } });
     if (dir) state.expanded.add(dir);
     saveExpanded();
     await refreshTree();
-    await openPage(res.page.path, { force: true });
-    focusTitle(true);
+    if (await openPage(res.page.path)) focusTitle(true);
   } catch (err) {
     toast(err.message, "error");
   }
@@ -2094,6 +2204,9 @@ function focusTitle(selectAll = false) {
 }
 
 async function duplicatePage(path) {
+  const wasCurrent = state.page?.path === path;
+  if (!(await flushPendingSave())) return;
+  if (wasCurrent && state.page) path = state.page.path;
   try {
     const data = await api("/api/page?path=" + encodeURIComponent(path));
     const title = data.page.title + " copy";
@@ -2130,13 +2243,15 @@ async function deletePath(path, isDir) {
     danger: true,
   });
   if (!ok) return;
+  const wasCurrent = state.page?.path === path;
+  if (!(await flushPendingSave())) return;
+  if (wasCurrent && state.page) path = state.page.path;
   try {
     await api("/api/delete", { method: "POST", body: { path } });
     const deletingCurrent =
       state.page && (isDir ? state.page.path === path || state.page.path.startsWith(path + "/") : state.page.path === path);
     if (deletingCurrent) {
-      state.page = null;
-      state.dirty = false;
+      replacePage(null);
     }
     await refreshTree();
     if (deletingCurrent) {
@@ -2171,6 +2286,9 @@ function startRename(row, path, isDir) {
       renderTree();
       return;
     }
+    const wasCurrent = state.page?.path === path;
+    if (!(await flushPendingSave())) { renderTree(); return; }
+    if (wasCurrent && state.page) path = state.page.path;
     try {
       const res = await api("/api/rename", { method: "POST", body: { path, name } });
       await refreshTree();
@@ -2178,6 +2296,7 @@ function startRename(row, path, isDir) {
         state.page.path = res.page.path;
         state.page.title = res.page.title;
         state.page.modTime = res.page.modTime;
+        state.savedFields = editableFields(res.page);
         el.title.textContent = res.page.title;
         history.replaceState(null, "", "#" + encodeURI(res.page.path));
         markActiveRow();
@@ -2323,13 +2442,13 @@ function renameInTree(path) {
 }
 
 async function createPageIn(dir) {
+  if (!(await flushPendingSave())) return;
   try {
     state.expanded.add(dir);
     saveExpanded();
     const res = await api("/api/page", { method: "POST", body: { dir, title: "", kind: "page" } });
     await refreshTree();
-    await openPage(res.page.path, { force: true });
-    focusTitle(true);
+    if (await openPage(res.page.path)) focusTitle(true);
   } catch (err) {
     toast(err.message, "error");
   }
@@ -2382,6 +2501,7 @@ function openEmojiPicker(x, y) {
     b.onclick = () => {
       if (!state.page) return;
       state.page.icon = b.dataset.emoji;
+      scheduleSave();
       if (b.dataset.emoji) state.icons[state.page.path] = b.dataset.emoji;
       else delete state.icons[state.page.path];
       closeMenu();
@@ -2665,8 +2785,8 @@ function bindShortcuts() {
     }
     if (mod && e.key.toLowerCase() === "s") {
       e.preventDefault();
-      if (state.page && state.dirty) savePage();
-      else updateSaveState("saved");
+      if (state.page && (state.dirty || state.saving)) savePage();
+      else if (!state.conflict) updateSaveState("saved");
       return;
     }
     if (e.key === "Escape") {
@@ -2712,12 +2832,17 @@ let touchRefreshTimer = 0;
  */
 function onTouched(paths) {
   const cur = state.page?.path;
+  const epoch = state.pageEpoch;
   if (!cur || !paths.includes(cur) || state.conflict) return;
   clearTimeout(touchRefreshTimer);
   touchRefreshTimer = setTimeout(async () => {
     try {
       const data = await api("/api/page?path=" + encodeURIComponent(cur));
-      if (state.page?.path !== cur || state.conflict) return;
+      if (!sameSession(epoch, cur) || state.conflict || state.saving) return;
+      if (!sameFields(editableFields(data.page), state.savedFields)) {
+        showConflict();
+        return;
+      }
       state.page.modTime = data.page.modTime;
       state.page.size = data.page.size;
     } catch {
@@ -2743,8 +2868,7 @@ function onExternalChange(paths) {
     // A file changing under an open caret is a question, not an order. Reload
     // would put the reader's sentence on the floor, so ask: the banner keeps
     // both versions and lets the person decide.
-    if (state.dirty || blocks?.isEditing?.()) {
-      updateSaveState("conflict");
+    if (state.dirty || state.saving || blocks?.isEditing?.()) {
       showConflict();
     } else {
       reloadFromDisk();
@@ -2788,11 +2912,11 @@ async function addEventOn(date, start = "", end = "") {
     try {
       const hit = await api("/api/resolve?target=" + encodeURIComponent("Calendar")).catch(() => null);
       if (hit?.found && hit.path) {
-        await openPage(hit.path, { force: true });
+        await openPage(hit.path);
       } else {
         const res = await api("/api/page", { method: "POST", body: { dir: "", title: "Calendar", kind: "page" } });
         await refreshTree();
-        await openPage(res.page.path, { force: true });
+        await openPage(res.page.path);
       }
     } catch (err) {
       toast(err.message, "error");
@@ -2803,7 +2927,7 @@ async function addEventOn(date, start = "", end = "") {
     toast("Open a page to hold the event", "error");
     return;
   }
-  if (state.dirty) await savePage();
+  if (!(await flushPendingSave())) return;
 
   const lines = (state.page.body || "").replace(/\r/g, "").split("\n");
   if (lines.length === 1 && !lines[0].trim()) lines.length = 0;

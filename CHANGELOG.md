@@ -6,6 +6,20 @@ tags; the app prints the same number with `collector -version`.
 Nothing here has ever rewritten a page it wasn't asked to. When a release
 changes the markdown grammar it says so, and the old shape keeps working.
 
+## 0.7.6 — 2026-12-30
+
+**Files:** no format or migration changes. Saves still write the same Markdown
+files in the chosen vault.
+
+- An edit made during a slow save is no longer lost. Acknowledgements only
+  settle the edits actually sent; any later text, title or icon is saved
+  using the acknowledged path and modification time before saying **Saved**.
+- Opening or creating another page, or switching workspaces, waits for pending
+  saves. If a write fails or conflicts, the current editor stays open so the
+  edit can be retried or explicitly discarded.
+- A quiet timestamp change is only accepted if the editable metadata as well as
+  the body is unchanged. A real metadata conflict is not silently overwritten.
+
 ## 0.7.5 — 2026-11-24
 
 **Files:** nothing moves, and no page is rewritten. The index gains a column it
