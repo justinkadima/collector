@@ -3140,3 +3140,10 @@ body.is-db .page-meta {
 }
 .link-candidate { display: block; text-align: left; width: 100%; overflow-wrap: anywhere; }
 .diagnostic-candidates { margin-top: 6px; border-left: 2px solid var(--border); padding-left: 6px; }
+
+.link-rewrite-file { padding: 8px 4px; border-bottom: 1px solid var(--border); }
+.link-rewrite-file h3 { font-size: 14px; margin: 0 0 5px; overflow-wrap: anywhere; }
+.link-rewrite-change { margin: 7px 0; overflow-wrap: anywhere; font-size: 13px; }
+.link-rewrite-change code { white-space: pre-wrap; }
+.link-rewrite-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; padding: 12px 20px; }
+.link-rewrite-result { font-size: 13px; color: var(--text-soft); overflow-wrap: anywhere; padding: 6px; }

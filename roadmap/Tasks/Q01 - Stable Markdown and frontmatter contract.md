@@ -17,3 +17,5 @@ depends: G09, R04, R06
 ## Evidence
 
 Pending implementation and verification.
+
+R06 follow-up: database `source:` is a known frontmatter path, separate from inline Markdown references. Companion-folder rename is covered; qualify standalone database-file moves and a database inside a relocated folder whose source is outside that folder, including implicit source and absolute-path settings. Preserve unrelated keys and detect conflicts.

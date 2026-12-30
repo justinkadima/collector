@@ -46,6 +46,7 @@ python3 scripts/test-save-queue.py ./collector
 python3 scripts/test-trash.py ./collector
 python3 scripts/test-undo.py ./collector
 python3 scripts/test-links.py ./collector
+python3 scripts/test-relocations.py ./collector
 node scripts/test-history.mjs
 node scripts/test-links.mjs
 ```
@@ -57,6 +58,8 @@ attachments, search and links. The page-history suite covers actual typing,
 structural edits, cells, tasks, drag gestures, save acknowledgements, external
 conflicts and session isolation. Link diagnostics exercises duplicate-title
 selection, encoded paths, source navigation and qualified picker insertion.
+Relocation tests cover user-approved link updates, active descendants,
+attachment targets, exact revisions and an explicit discard.
 Unit tests pin coalescing, storage bounds and link parsing/resolution. Use
 `--chromium /path/to/chromium` to select an existing browser.
 

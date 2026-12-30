@@ -97,6 +97,7 @@ func (s *Server) handleSavePage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	old := in.Path
+	snapshot := s.beforeRelocation(v, old, in.PreviewLinks && in.WillRename())
 	p, err := v.Write(in)
 	if err != nil {
 		writeErr(w, err)
@@ -108,20 +109,37 @@ func (s *Server) handleSavePage(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = ix.Upsert(p)
 	}
+	var moves []vault.Relocation
+	var warning string
 	if old != p.Path {
-		if v.SyncDBSource(old, p.Path) {
-			if ix != nil {
+		moves = append(moves, vault.Relocation{From: old, To: p.Path})
+		companion, moved, updated, err := v.SyncDBSourceRelocation(old, p.Path, p.Hash)
+		if moved {
+			moves = append(moves, companion)
+		}
+		if err != nil {
+			warning = "Database source change incomplete: " + err.Error()
+		}
+		// Use the exact guarded metadata-write acknowledgement, never a later
+		// reread that could accidentally adopt an independent writer's hash.
+		if updated.Path != "" && err == nil {
+			p = updated
+		}
+		if ix != nil {
+			if moved {
 				s.reindexAll(v, ix)
+			} else if updated.Path != "" && err == nil {
+				_ = ix.Upsert(p)
 			}
 		}
 	}
 	s.markWritten(old, p.Path)
-	writeJSON(w, http.StatusOK, map[string]any{
-		"page":      p,
-		"renamed":   old != p.Path,
-		"prevPath":  old,
-		"backlinks": s.backlinks(p),
-	})
+	out := map[string]any{"page": p, "renamed": old != p.Path, "prevPath": old, "backlinks": s.backlinks(p)}
+	if warning != "" {
+		out["linkWarning"] = warning
+	}
+	s.addRelocationPreview(out, v, snapshot, moves, p.Path)
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) backlinks(p vault.Page) []index.LinkRef {
@@ -189,31 +207,101 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleRename(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		Path string `json:"path"`
-		Name string `json:"name"`
+		Path         string `json:"path"`
+		Name         string `json:"name"`
+		PreviewLinks bool   `json:"previewLinks"`
 	}
 	if err := readJSON(r, &in); err != nil {
 		writeErr(w, err)
 		return
 	}
 	rel := cleanRel(in.Path)
-	s.mu.Lock()
+	s.mu.RLock()
 	v, ix := s.v, s.idx
-	s.mu.Unlock()
+	s.mu.RUnlock()
 	if v == nil {
 		writeErr(w, vault.ErrNotFound)
 		return
 	}
 	isDir := false
 	if abs, err := v.Abs(rel); err == nil {
-		if st, err := os.Stat(abs); err == nil {
+		if st, err := os.Lstat(abs); err == nil {
 			isDir = st.IsDir()
 		}
 	}
+	snapshot := s.beforeRelocation(v, rel, in.PreviewLinks)
 	p, err := v.Rename(rel, in.Name)
 	if err != nil {
 		writeErr(w, err)
 		return
+	}
+	var moves []vault.Relocation
+	var warning string
+	if rel != p.Path {
+		moves = append(moves, vault.Relocation{From: rel, To: p.Path, Directory: isDir})
+		if !isDir {
+			companion, moved, updated, err := v.SyncDBSourceRelocation(rel, p.Path, p.Hash)
+			if moved {
+				moves = append(moves, companion)
+			}
+			if err != nil {
+				warning = err.Error()
+			}
+			if updated.Path != "" && err == nil {
+				p = updated
+			}
+		}
+	}
+	s.markWritten(rel, p.Path)
+	if ix != nil {
+		if isDir || len(moves) > 1 {
+			s.reindexAll(v, ix)
+		} else {
+			_ = ix.Remove(rel)
+			_ = ix.Upsert(p)
+		}
+	}
+	out := map[string]any{"page": p, "isDir": isDir, "prevPath": rel, "moves": moves}
+	if warning != "" {
+		out["linkWarning"] = warning
+	}
+	s.addRelocationPreview(out, v, snapshot, moves, p.Path)
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleMove(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Path         string `json:"path"`
+		Dir          string `json:"dir"`
+		PreviewLinks bool   `json:"previewLinks"`
+	}
+	if err := readJSON(r, &in); err != nil {
+		writeErr(w, err)
+		return
+	}
+	rel := cleanRel(in.Path)
+	s.mu.RLock()
+	v, ix := s.v, s.idx
+	s.mu.RUnlock()
+	if v == nil {
+		writeErr(w, vault.ErrNotFound)
+		return
+	}
+	isDir := false
+	if abs, err := v.Abs(rel); err == nil {
+		if st, err := os.Lstat(abs); err == nil {
+			isDir = st.IsDir()
+		}
+	}
+	snapshot := s.beforeRelocation(v, rel, in.PreviewLinks)
+	p, err := v.Move(rel, cleanRel(in.Dir))
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	var moves []vault.Relocation
+	if rel != p.Path {
+		moves = append(moves, vault.Relocation{From: rel, To: p.Path, Directory: isDir})
 	}
 	s.markWritten(rel, p.Path)
 	if ix != nil {
@@ -224,42 +312,9 @@ func (s *Server) handleRename(w http.ResponseWriter, r *http.Request) {
 			_ = ix.Upsert(p)
 		}
 	}
-	if !isDir {
-		if v.SyncDBSource(rel, p.Path) && ix != nil {
-			s.reindexAll(v, ix)
-		}
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"page": p, "isDir": isDir, "prevPath": rel})
-}
-
-func (s *Server) handleMove(w http.ResponseWriter, r *http.Request) {
-	var in struct {
-		Path string `json:"path"`
-		Dir  string `json:"dir"`
-	}
-	if err := readJSON(r, &in); err != nil {
-		writeErr(w, err)
-		return
-	}
-	rel := cleanRel(in.Path)
-	s.mu.Lock()
-	v, ix := s.v, s.idx
-	s.mu.Unlock()
-	if v == nil {
-		writeErr(w, vault.ErrNotFound)
-		return
-	}
-	p, err := v.Move(rel, cleanRel(in.Dir))
-	if err != nil {
-		writeErr(w, err)
-		return
-	}
-	s.markWritten(rel, p.Path)
-	if ix != nil {
-		_ = ix.Remove(rel)
-		_ = ix.Upsert(p)
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"page": p, "prevPath": rel})
+	out := map[string]any{"page": p, "isDir": isDir, "prevPath": rel, "moves": moves}
+	s.addRelocationPreview(out, v, snapshot, moves, p.Path)
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {

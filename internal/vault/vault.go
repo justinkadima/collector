@@ -268,6 +268,12 @@ type WriteInput struct {
 	ExpectRevision  string   `json:"expectRevision,omitempty"`  // SHA-256, takes precedence over expectMod
 	RequireExisting bool     `json:"requireExisting,omitempty"` // even an explicit overwrite must not recreate a missing page
 	NoRename        bool     `json:"noRename"`
+	PreviewLinks    bool     `json:"previewLinks,omitempty"`
+}
+
+func (in WriteInput) WillRename() bool {
+	want := sanitizeName(in.Title)
+	return !in.NoRename && want != "" && want != titleOf(in.Path)
 }
 
 // Write saves a page, renaming its file if the title changed (the filename is
@@ -317,7 +323,10 @@ func (v *Vault) Write(in WriteInput) (Page, error) {
 	if in.Title != "" && !in.NoRename {
 		want := sanitizeName(in.Title)
 		if want != "" && want != titleOf(rel) {
-			target = v.uniqueRel(path.Dir(rel), want, ".md", rel)
+			target, err = v.uniqueRel(path.Dir(rel), want, ".md", rel)
+			if err != nil {
+				return Page{}, err
+			}
 		}
 	}
 	targetAbs := v.abs(target)
@@ -349,19 +358,14 @@ func (v *Vault) Write(in WriteInput) (Page, error) {
 		if target != rel {
 			// A case-only rename aliases the original file on case-insensitive
 			// filesystems. A different existing target must never be replaced.
-			alias := false
-			if exists && strings.EqualFold(rel, target) {
-				if targetInfo, err := os.Stat(targetAbs); err == nil {
-					alias = os.SameFile(info, targetInfo)
-				}
-			}
+			alias := exists && samePathObject(abs, targetAbs)
 			if !alias {
 				if err := checkWriteRevision(targetAbs, ""); err != nil {
 					return err
 				}
 			}
 			if exists {
-				if err := os.Rename(abs, targetAbs); err != nil {
+				if err := renameVaultPath(abs, targetAbs, alias); err != nil {
 					return err
 				}
 				moved = true
@@ -373,7 +377,7 @@ func (v *Vault) Write(in WriteInput) (Page, error) {
 		// A failed replacement after a rename must leave the original bytes
 		// reachable. Roll back the filename only if neither path was changed.
 		if moved && checkWriteRevision(abs, "") == nil && checkWriteRevision(targetAbs, oldRevision) == nil {
-			_ = os.Rename(targetAbs, abs)
+			_ = renameNoReplace(targetAbs, abs)
 		}
 		return Page{}, err
 	}
@@ -431,6 +435,10 @@ func checkWriteRevision(abs, revision string) error {
 // precondition immediately before the atomic replacement and removes the temp
 // file on failure. A writer that does not share the lock is not fully atomic.
 func (v *Vault) writeAtomicChecked(abs, content string, check func() error) error {
+	return v.writeAtomicCheckedMode(abs, content, 0, check)
+}
+
+func (v *Vault) writeAtomicCheckedMode(abs, content string, mode fs.FileMode, check func() error) error {
 	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
 		return err
 	}
@@ -440,6 +448,12 @@ func (v *Vault) writeAtomicChecked(abs, content string, check func() error) erro
 	}
 	tmpName := tmp.Name()
 	defer os.Remove(tmpName)
+	if mode != 0 {
+		if err := tmp.Chmod(mode); err != nil {
+			_ = tmp.Close()
+			return err
+		}
+	}
 	if _, err := tmp.WriteString(content); err != nil {
 		_ = tmp.Close()
 		return err
@@ -475,8 +489,11 @@ func (v *Vault) Create(dir, title, kind string) (Page, error) {
 		if dirRel != "" {
 			rel = dirRel + "/" + name
 		}
-		rel = v.uniqueRel(dirRel, name, "", "")
-		if err := os.MkdirAll(v.abs(rel), 0o755); err != nil {
+		rel, err = v.uniqueRel(dirRel, name, "", "")
+		if err != nil {
+			return Page{}, err
+		}
+		if err := os.Mkdir(v.abs(rel), 0o755); err != nil {
 			return Page{}, err
 		}
 		return Page{Path: rel, Title: name}, nil
@@ -486,7 +503,10 @@ func (v *Vault) Create(dir, title, kind string) (Page, error) {
 	if name == "" {
 		name = "Untitled"
 	}
-	rel := v.uniqueRel(dirRel, name, ".md", "")
+	rel, err := v.uniqueRel(dirRel, name, ".md", "")
+	if err != nil {
+		return Page{}, err
+	}
 	abs := v.abs(rel)
 	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
 		return Page{}, err
@@ -507,24 +527,73 @@ func (v *Vault) Create(dir, title, kind string) (Page, error) {
 	return v.readLocked(rel)
 }
 
+// renameVaultPath never replaces a different existing filesystem object.
+// A case-only alias of the very same file on a case-insensitive filesystem is
+// the one case in which the ordinary rename is necessary.
+func renameVaultPath(src, dst string, alias bool) error {
+	if alias {
+		return os.Rename(src, dst)
+	}
+	if err := renameNoReplace(src, dst); err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			return ErrConflict
+		}
+		return err
+	}
+	return nil
+}
+
+func samePathObject(src, dst string) bool {
+	if !strings.EqualFold(src, dst) {
+		return false
+	}
+	a, err := os.Lstat(src)
+	if err != nil {
+		return false
+	}
+	b, err := os.Lstat(dst)
+	if err != nil || !os.SameFile(a, b) {
+		return false
+	}
+	// On a case-sensitive filesystem two differently named hardlinks are
+	// distinct directory entries, not a case-only alias.
+	if filepath.Dir(src) == filepath.Dir(dst) && filepath.Base(src) != filepath.Base(dst) {
+		entries, err := os.ReadDir(filepath.Dir(src))
+		if err != nil {
+			return false
+		}
+		for _, entry := range entries {
+			if entry.Name() == filepath.Base(dst) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func (v *Vault) Rename(rel, newName string) (Page, error) {
 	unlock, err := v.lockWrite()
 	if err != nil {
 		return Page{}, err
 	}
 	defer unlock()
-
-	abs, clean, err := v.resolve(rel)
+	_, clean, err := v.resolve(rel)
+	if err != nil || clean == "" {
+		return Page{}, ErrInvalid
+	}
+	abs, st, err := checkedPath(v.root, clean, false)
+	if os.IsNotExist(err) {
+		return Page{}, ErrNotFound
+	}
 	if err != nil {
 		return Page{}, err
 	}
-	st, err := os.Stat(abs)
-	if err != nil {
-		return Page{}, ErrNotFound
-	}
 	isDir := st.IsDir()
+	if !isDir && (!st.Mode().IsRegular() || !strings.EqualFold(path.Ext(clean), ".md")) {
+		return Page{}, ErrInvalid
+	}
 	name := sanitizeName(newName)
-	if name == "" {
+	if name == "" || ignoredDirs[name] && isDir {
 		return Page{}, ErrInvalid
 	}
 	dir := path.Dir(clean)
@@ -533,16 +602,16 @@ func (v *Vault) Rename(rel, newName string) (Page, error) {
 	}
 	ext := ""
 	if !isDir {
-		ext = ".md"
+		ext = path.Ext(clean)
 	}
-	if isDir && dir == "" && ignoredDirs[name] {
-		return Page{}, ErrInvalid
+	target, err := v.uniqueRel(dir, name, ext, clean)
+	if err != nil {
+		return Page{}, err
 	}
-	target := v.uniqueRel(dir, name, ext, clean)
 	if target == clean {
 		return v.readPageOrDir(clean, isDir)
 	}
-	if err := os.Rename(abs, v.abs(target)); err != nil {
+	if err := renameVaultPath(abs, v.abs(target), samePathObject(abs, v.abs(target))); err != nil {
 		return Page{}, err
 	}
 	return v.readPageOrDir(target, isDir)
@@ -554,34 +623,54 @@ func (v *Vault) Move(rel, newDir string) (Page, error) {
 		return Page{}, err
 	}
 	defer unlock()
-
-	abs, clean, err := v.resolve(rel)
+	_, clean, err := v.resolve(rel)
+	if err != nil || clean == "" {
+		return Page{}, ErrInvalid
+	}
+	abs, st, err := checkedPath(v.root, clean, false)
+	if os.IsNotExist(err) {
+		return Page{}, ErrNotFound
+	}
 	if err != nil {
 		return Page{}, err
 	}
-	st, err := os.Stat(abs)
-	if err != nil {
-		return Page{}, ErrNotFound
-	}
-	if st.IsDir() {
+	isDir := st.IsDir()
+	if !isDir && (!st.Mode().IsRegular() || !strings.EqualFold(path.Ext(clean), ".md")) {
 		return Page{}, ErrInvalid
 	}
 	dirRel, err := v.cleanDir(newDir)
 	if err != nil {
 		return Page{}, err
 	}
-	if dirRel == path.Dir(clean) || (dirRel == "" && path.Dir(clean) == ".") {
-		return v.readLocked(clean)
+	if dirRel != "" {
+		_, dst, err := checkedPath(v.root, dirRel, false)
+		if err != nil || !dst.IsDir() {
+			return Page{}, ErrInvalid
+		}
 	}
-	base := titleOf(clean)
-	target := v.uniqueRel(dirRel, base, ".md", clean)
-	if err := os.MkdirAll(v.abs(dirRel), 0o755); err != nil {
+	oldDir := path.Dir(clean)
+	if oldDir == "." {
+		oldDir = ""
+	}
+	if oldDir == dirRel {
+		return v.readPageOrDir(clean, isDir)
+	}
+	if isDir && (strings.EqualFold(dirRel, clean) || strings.HasPrefix(strings.ToLower(dirRel), strings.ToLower(clean)+"/")) {
+		return Page{}, ErrInvalid
+	}
+	base, ext := path.Base(clean), ""
+	if !isDir {
+		ext = path.Ext(base)
+		base = strings.TrimSuffix(base, ext)
+	}
+	target, err := v.uniqueRel(dirRel, base, ext, clean)
+	if err != nil {
 		return Page{}, err
 	}
-	if err := os.Rename(abs, v.abs(target)); err != nil {
+	if err := renameVaultPath(abs, v.abs(target), samePathObject(abs, v.abs(target))); err != nil {
 		return Page{}, err
 	}
-	return v.readLocked(target)
+	return v.readPageOrDir(target, isDir)
 }
 
 // AllPages walks the vault and parses every markdown file. Used to build the
@@ -668,7 +757,7 @@ func (v *Vault) abs(rel string) string {
 
 // uniqueRel returns a vault-relative path in dir that does not exist yet.
 // exclude is ignored when checking (so renaming a file to its own name works).
-func (v *Vault) uniqueRel(dir, name, ext, exclude string) string {
+func (v *Vault) uniqueRel(dir, name, ext, exclude string) (string, error) {
 	build := func(n string) string {
 		f := n + ext
 		if dir == "" || dir == "." {
@@ -677,18 +766,20 @@ func (v *Vault) uniqueRel(dir, name, ext, exclude string) string {
 		return dir + "/" + f
 	}
 	candidate := build(name)
-	for i := 2; i < 1000; i++ {
-		// A case-only rename ("Notes" -> "notes") stats as the same file on
-		// macOS, so compare case-insensitively as well.
-		if candidate == exclude || strings.EqualFold(candidate, exclude) {
-			return candidate
+	for i := 2; i <= 1000; i++ {
+		if candidate == exclude || exclude != "" && samePathObject(v.abs(exclude), v.abs(candidate)) {
+			return candidate, nil
 		}
-		if _, err := os.Stat(v.abs(candidate)); err != nil {
-			return candidate
+		_, err := os.Lstat(v.abs(candidate))
+		if os.IsNotExist(err) {
+			return candidate, nil
+		}
+		if err != nil {
+			return "", err
 		}
 		candidate = build(fmt.Sprintf("%s %d", name, i))
 	}
-	return candidate
+	return "", fmt.Errorf("%w: no unused path found", ErrConflict)
 }
 
 func titleOf(rel string) string {

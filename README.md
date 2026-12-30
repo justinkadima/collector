@@ -128,7 +128,9 @@ file. Never remove the whole `.collector/` folder to rebuild search.
 
 ## What it does
 
-- Sidebar tree with inline rename, drag-to-move, new page/folder, trash.
+- Sidebar tree with inline rename, drag-to-move for pages and folders, new
+  page/folder, trash. A collision receives a distinct unused path; an existing
+  file/folder is never replaced.
 - Page-body undo/redo across blocks, table cells, drags and tasks: Ctrl/⌘+Z,
   Ctrl/⌘+Shift+Z (also Ctrl+Y), or the page menu. Rapid typing is grouped.
   History is limited to 100 edits and 16 MiB of prior/future text in memory,
@@ -182,6 +184,17 @@ file. Never remove the whole `.collector/` folder to rebuild search.
   excludes external URLs and code examples, recognizes encoded or escaped
   spaces, Unicode and literal percent names, and refuses unsafe paths or
   symlink targets. It never edits a note.
+- Renaming or moving a page/folder offers **Review links** in the toolbar,
+  with before/after reference destinations by source note and line. The path
+  move happens first; select **Update links** to repair affected references
+  or **Keep links unchanged** to discard the preview. Relative page and
+  attachment targets are rebased, exact wiki paths preserve aliases and
+  heading fragments, and ambiguous original links are skipped. The preview
+  is session-only (expires after 10 minutes); subsequent renames supersede
+  the earlier preview. Each source is checked by its full-file revision
+  before any writes. A stale source cancels the batch, and late independent
+  filesystem conflicts are reported per file. No unapproved note changes,
+  frontmatter reserialization, attachment rewrites, or hidden history.
 - Typing `[[` opens a page browser at the caret: every
   page listed by icon and title, most recent first, with its folder on the right.
   Keep typing to filter (prefix, substring, then subsequence — `[[sprn` finds

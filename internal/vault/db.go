@@ -766,20 +766,30 @@ func sortRows(rows []Row, key, dir string) []Row {
 // name, the folder follows. Renaming "Tasks" gives you "Projects" and
 // "Projects/", not a database pointing at a folder nobody can find.
 func (v *Vault) SyncDBSource(oldRel, newRel string) bool {
+	_, moved, _, _ := v.SyncDBSourceRelocation(oldRel, newRel, "")
+	return moved
+}
+
+// SyncDBSourceRelocation reports the actual companion-folder path, including
+// any collision suffix, so link previews also cover that existing behavior.
+func (v *Vault) SyncDBSourceRelocation(oldRel, newRel, expected string) (Relocation, bool, Page, error) {
 	if oldRel == "" || newRel == "" || oldRel == newRel {
-		return false
+		return Relocation{}, false, Page{}, nil
 	}
 	p, err := v.Read(newRel)
-	if err != nil || !isDatabase(p) {
-		return false
+	if err != nil {
+		return Relocation{}, false, Page{}, err
 	}
-	oldBase := strings.TrimSuffix(path.Base(oldRel), ".md")
-	newBase := strings.TrimSuffix(path.Base(newRel), ".md")
-	if oldBase == newBase {
-		return false
+	if expected != "" && p.Hash != expected {
+		return Relocation{}, false, Page{}, ErrConflict
 	}
-	if !strings.EqualFold(strings.TrimSpace(p.Props["source"]), oldBase) {
-		return false
+	if !isDatabase(p) {
+		return Relocation{}, false, Page{}, nil
+	}
+	oldBase := titleOf(oldRel)
+	newBase := titleOf(newRel)
+	if oldBase == newBase || !strings.EqualFold(strings.TrimSpace(p.Props["source"]), oldBase) {
+		return Relocation{}, false, Page{}, nil
 	}
 	dir := path.Dir(newRel)
 	if dir == "." {
@@ -789,14 +799,21 @@ func (v *Vault) SyncDBSource(oldRel, newRel string) bool {
 	if dir != "" {
 		oldDir = dir + "/" + oldBase
 	}
+	var move Relocation
 	moved := false
+	source := newBase
 	if abs, err := v.Abs(oldDir); err == nil {
-		if st, err := os.Stat(abs); err == nil && st.IsDir() {
-			if _, err := v.Rename(oldDir, newBase); err == nil {
-				moved = true
+		if st, err := os.Lstat(abs); err == nil && st.IsDir() {
+			renamed, err := v.Rename(oldDir, newBase)
+			if err != nil {
+				return move, false, Page{}, err
 			}
+			move = Relocation{From: oldDir, To: renamed.Path, Directory: true}
+			moved = move.From != move.To
+			source = path.Base(renamed.Path)
 		}
 	}
-	_, _ = v.PatchMeta(newRel, map[string]string{"source": newBase}, nil)
-	return moved
+	// An independent edit during the folder move must not be overwritten.
+	updated, err := v.patchMeta(newRel, map[string]string{"source": source}, nil, p.Hash)
+	return move, moved, updated, err
 }

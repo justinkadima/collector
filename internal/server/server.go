@@ -42,6 +42,9 @@ type Server struct {
 	writtenMu sync.Mutex
 	written   map[string]writtenFile // what our own writes left on disk
 
+	planMu    sync.Mutex
+	linkPlans map[string]pendingLinkPlan
+
 	subsMu sync.Mutex
 	subs   map[chan []byte]struct{}
 
@@ -130,6 +133,8 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /api/backlinks", auth(s.handleBacklinks))
 	mux.HandleFunc("GET /api/resolve", auth(s.handleResolve))
 	mux.HandleFunc("GET /api/link-diagnostics", auth(s.handleLinkDiagnostics))
+	mux.HandleFunc("POST /api/link-updates/apply", auth(s.handleApplyLinkUpdates))
+	mux.HandleFunc("POST /api/link-updates/discard", auth(s.handleDiscardLinkUpdates))
 	mux.HandleFunc("GET /api/events", auth(s.handleEvents))
 	mux.HandleFunc("GET /api/config", auth(s.handleGetConfig))
 	mux.HandleFunc("POST /api/config", auth(s.handleSetConfig))

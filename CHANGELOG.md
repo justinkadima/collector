@@ -43,6 +43,13 @@ coordinates Collector and MCP writes; Markdown remains the source of truth.
   derived backlink index is rebuilt with unambiguous targets; no note is
   rewritten. Attachment serving refuses symlinks.
 
+- Renames and page/folder moves offer a reviewable list of affected link
+  destinations. Explicit approval updates only those literal spans, preserving
+  frontmatter, aliases, headings, relative attachment locations, and code
+  examples. A stale revision aborts the preflight without overwriting newer
+  editor changes; late conflicts are reported per file. Fixed the tree
+  drag/drop handler and no-clobber path allocation, including case collisions.
+
 ## 0.7.6 — 2026-12-30
 
 **Files:** no format or migration changes. Saves still write the same Markdown

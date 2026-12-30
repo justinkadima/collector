@@ -38,6 +38,8 @@ const state = {
   saving: false,
   savePromise: null,
   viewPromise: null,
+  relocationPromise: null,
+  pendingLinkPlans: new Map(),
   saveTimer: 0,
   editRevision: 0,
   pageEpoch: 0,
@@ -203,8 +205,10 @@ function toggleTheme() {
 }
 
 function onWorkspaceData(data) {
+  if (state.workspace !== (data.workspace || "")) state.pendingLinkPlans.clear();
   state.needsWorkspace = !!data.needsWorkspace;
   state.workspace = data.workspace || "";
+  renderLinkPlanButton();
   state.tree = data.tree || null;
   state.icons = data.icons || {};
   state.theme = data.theme || state.theme;
@@ -453,7 +457,7 @@ function renderTree() {
       row.dataset.path = n.path;
       row.dataset.dir = n.dir ? "1" : "0";
       row.style.paddingLeft = depth * 13 + 2 + "px";
-      row.draggable = !n.dir;
+      row.draggable = true;
       const open = n.dir && state.expanded.has(n.path);
       if (open) row.classList.add("open");
       if (!n.dir && state.page?.path === n.path) row.classList.add("active");
@@ -856,6 +860,7 @@ function currentPayload(force) {
     expectMod: force ? 0 : p.modTime,
     expectRevision: force ? "" : p.revision || "",
     requireExisting: true,
+    previewLinks: true,
   };
 }
 
@@ -892,6 +897,16 @@ async function provedQuiet(path, epoch) {
  * because an earlier generation was acknowledged.
  */
 function savePage({ force = false } = {}) {
+  if (state.relocationPromise) {
+    const pending=state.relocationPromise, epoch=state.pageEpoch;
+    return pending.then(() => {
+      if (state.relocationPromise===pending) state.relocationPromise=null;
+      return epoch===state.pageEpoch ? savePage({force}) : false;
+    },() => {
+      if (state.relocationPromise===pending)state.relocationPromise=null;
+      return epoch===state.pageEpoch ? savePage({force}) : false;
+    });
+  }
   if (state.viewPromise) {
     const pending = state.viewPromise;
     const epoch = state.pageEpoch;
@@ -997,6 +1012,7 @@ async function drainSaves(force) {
       hideBanner();
       state.backlinks = res.backlinks || [];
       if (res.renamed) {
+        receiveLinkPlan(res);
         history.replaceState(null, "", "#" + encodeURI(res.page.path));
         refreshTree();
         if (state.db && state.page.type === "database") {
@@ -1107,7 +1123,8 @@ function bindChrome() {
     e.preventDefault();
     openPageMenu(e.clientX, e.clientY, row.dataset.path, row.dataset.dir === "1");
   });
-  // drag pages onto folders
+  $("#link-review-btn").onclick = () => reviewLinkUpdates();
+  // drag pages and folders onto folders
   el.tree.addEventListener("dragstart", (e) => {
     const row = e.target.closest(".tree-row");
     if (!row) return;
@@ -1116,7 +1133,7 @@ function bindChrome() {
   });
   const isDropRow = (t) => {
     const row = t.closest?.(".tree-row");
-    return row && (row.dataset.dir === "1" || row.dataset.path === "");
+    return row && (row.dataset.dir === "1" || row.dataset.path === "") ? row : null;
   };
   el.tree.addEventListener("dragover", (e) => {
     const row = isDropRow(e.target);
@@ -1140,24 +1157,12 @@ function bindChrome() {
     if (!(await flushPendingSave())) return;
     if (wasCurrent && state.page) src = state.page.path;
     try {
-      const res = await api("/api/move", { method: "POST", body: { path: src, dir: row.dataset.path } });
+      await relocateInTree("/api/move", {path:src,dir:row.dataset.path});
       state.expanded.add(row.dataset.path);
       saveExpanded();
       await refreshTree();
-      if (state.page?.path === src) {
-        const changed = state.page.revision && state.page.revision !== res.page.revision;
-        state.page.path = res.page.path;
-        if (changed) showConflict();
-        else {
-          state.page.revision = res.page.revision;
-          state.page.modTime = res.page.modTime;
-        }
-        history.replaceState(null, "", "#" + encodeURI(res.page.path));
-      }
       toast(`Moved to ${row.dataset.path || "workspace"}`);
-    } catch (err) {
-      toast(err.message, "error");
-    }
+    } catch (err) { toast(err.message,"error"); }
   });
 
   el.pageIcon.dataset.opensMenu = "1";
@@ -1611,6 +1616,155 @@ async function openLinkDiagnostics() {
       list.append(row);
     }
   } catch (err) { status.textContent = err.message; }
+}
+
+function relocatedPath(path, moves) {
+  let result = path;
+  for (const m of moves || []) {
+    if (result === m.from) result = m.to;
+    else if (m.directory && result.startsWith(m.from + "/")) result = m.to + result.slice(m.from.length);
+  }
+  return result;
+}
+
+function renderLinkPlanButton() {
+  const button = $("#link-review-btn");
+  if (!button) return;
+  const n = state.pendingLinkPlans.size;
+  button.classList.toggle("hidden", !n);
+  button.textContent = n ? `Review links (${n})` : "Review links";
+}
+
+function receiveLinkPlan(res) {
+  if (res.supersededLinkPlan) state.pendingLinkPlans.delete(res.supersededLinkPlan);
+  if (res.linkWarning) toast(res.linkWarning, "error");
+  if (res.linkPlan?.workspace === state.workspace) {
+    state.pendingLinkPlans.set(res.linkPlan.id, res.linkPlan);
+    toast("Link updates available. Review links before changing any notes.");
+  }
+  renderLinkPlanButton();
+}
+
+// A folder move can relocate the active descendant even though the returned
+// object is the folder. Keep the editor bound to its new path without replacing
+// text typed while the request was in flight. Saves wait for this operation.
+async function relocateInTree(endpoint, payload) {
+  const workspace = state.workspace, current = state.page?.path, title = state.page?.title, epoch = state.pageEpoch;
+  const pending = api(endpoint, {method:"POST",body:{...payload,previewLinks:true}}).then(res => {
+    if (state.workspace !== workspace) return res;
+    const moves = res.moves || [];
+    if (state.page && state.pageEpoch === epoch && state.page.path === current) {
+      const next = relocatedPath(current,moves);
+      if (next !== current) {
+        state.page.path = next;
+        if (!res.isDir && res.page?.path === next) {
+          const changed=state.page.revision && state.page.revision!==res.page.revision;
+          if (state.page.title === title) {
+            state.page.title = res.page.title;
+            el.title.textContent = res.page.title;
+            setTitle(res.page.title);
+          }
+          if (changed) showConflict();
+          else {
+            state.page.revision = res.page.revision;
+            state.page.modTime = res.page.modTime;
+            state.savedFields = editableFields(res.page);
+          }
+        }
+        if (state.db) {
+          state.db.path=next;
+          state.db._refresh?.();
+        }
+        history.replaceState(null,"","#"+encodeURI(next));
+        renderCrumbs();
+        markActiveRow();
+      }
+    }
+    state.expanded = new Set([...state.expanded].map(p=>relocatedPath(p,moves)));
+    saveExpanded();
+    receiveLinkPlan(res);
+    return res;
+  });
+  state.relocationPromise=pending;
+  try { return await pending; }
+  finally { if(state.relocationPromise===pending)state.relocationPromise=null; }
+}
+
+function reviewLinkUpdates() {
+  const plan = [...state.pendingLinkPlans.values()].at(-1);
+  if (!plan || plan.workspace !== state.workspace) return;
+  const count=plan.files.reduce((n,file)=>n+file.changes.length,0);
+  const modal=linkDialog("Review link updates",
+    `${count} proposed reference change${count===1?"":"s"} in ${plan.files.length} note${plan.files.length===1?"":"s"}. Nothing is rewritten until you approve.`);
+  const list=$(".trash-list",modal),status=$(".trash-status",modal), close=$("[data-close]",modal);
+  let busy=false;
+  modal.addEventListener("cancel",e=>{if(busy)e.preventDefault()});
+  const summary=document.createElement("p");
+  summary.className="trash-time";
+  summary.textContent=plan.moves.map(m=>m.from+" → "+m.to).join(" · ");
+  list.append(summary);
+  for (const file of plan.files) {
+    const row=document.createElement("div");row.className="link-rewrite-file";
+    const name=document.createElement("h3");name.textContent=file.path;row.append(name);
+    for (const change of file.changes) {
+      const p=document.createElement("div");p.className="link-rewrite-change";
+      const line=document.createElement("span");line.className="trash-time";line.textContent=`Line ${change.line} · ${change.kind}`;
+      const old=document.createElement("code");old.textContent=change.before;
+      const arrow=document.createElement("span");arrow.textContent=" → ";
+      const next=document.createElement("code");next.textContent=change.after;
+      p.append(line,document.createElement("br"),old,arrow,next);row.append(p);
+    }
+    list.append(row);
+  }
+  for (const skipped of plan.skipped||[]) {
+    const p=document.createElement("p");p.className="trash-time";
+    p.textContent=`Not changed: ${skipped.path}:${skipped.line} “${skipped.target}” — ${skipped.reason}`;
+    list.append(p);
+  }
+  const actions=document.createElement("div");actions.className="link-rewrite-actions";
+  const discard=document.createElement("button");discard.className="btn-ghost";discard.textContent="Keep links unchanged";
+  const apply=document.createElement("button");apply.className="btn-primary";apply.textContent="Update links";apply.disabled=!count;
+  actions.append(discard,apply);modal.append(actions);
+  const forget=()=>{state.pendingLinkPlans.delete(plan.id);renderLinkPlanButton();};
+  discard.onclick=async()=>{
+    discard.disabled=true;apply.disabled=true;
+    try {await api("/api/link-updates/discard",{method:"POST",body:{id:plan.id,workspace:plan.workspace}});}
+    catch(err){status.textContent=err.message;}
+    forget();modal.close();
+  };
+  apply.onclick=async()=>{
+    busy=true;close.disabled=true;apply.disabled=true;discard.disabled=true;
+    try {
+      if (!(await flushPendingSave())||state.workspace!==plan.workspace) {
+        status.textContent="Resolve pending edits before updating links.";apply.disabled=false;discard.disabled=false;return;
+      }
+      const res=await api("/api/link-updates/apply",{method:"POST",body:{id:plan.id,workspace:plan.workspace}});
+      forget();
+      status.textContent=res.indexWarning||`Updated ${res.updated} of ${res.results.length} notes.`;
+      for (const r of res.results.filter(r=>r.status!=="updated")) {
+        const line=document.createElement("div");line.className="link-rewrite-result";
+        line.textContent=`${r.path}: ${r.status}${r.error?" — "+r.error:" (unchanged)"}`;
+        list.append(line);
+      }
+      if (res.updated>0&&state.workspace===plan.workspace) {
+        await refreshTree();
+        const current=state.page?.path;
+        if (res.results.some(r=>r.path===current&&r.status==="updated")) await reloadFromDisk();
+        else if (current) {
+          try {
+            const data=await api("/api/page?path="+encodeURIComponent(current));
+            if(state.page?.path===current && state.workspace===plan.workspace) {
+              state.backlinks=data.backlinks||[];renderBacklinks();
+            }
+          } catch {}
+        }
+      }
+      discard.textContent="Close";discard.disabled=false;discard.onclick=()=>modal.close();
+    } catch(err) {
+      forget();status.textContent=err.message+" — check saved files before retrying.";
+      discard.textContent="Close";discard.disabled=false;discard.onclick=()=>modal.close();
+    } finally {busy=false;close.disabled=false;}
+  };
 }
 
 /** Keys that belong to the slash menu and the link picker, while they are open. */
@@ -2527,23 +2681,8 @@ function startRename(row, path, isDir) {
     if (!(await flushPendingSave())) { renderTree(); return; }
     if (wasCurrent && state.page) path = state.page.path;
     try {
-      const res = await api("/api/rename", { method: "POST", body: { path, name } });
+      await relocateInTree("/api/rename", {path,name});
       await refreshTree();
-      if (!isDir && state.page?.path === path && res.page?.path) {
-        const changed = state.page.revision && state.page.revision !== res.page.revision;
-        state.page.path = res.page.path;
-        state.page.title = res.page.title;
-        if (changed) showConflict();
-        else {
-          state.page.revision = res.page.revision;
-          state.page.modTime = res.page.modTime;
-          state.savedFields = editableFields(res.page);
-        }
-        el.title.textContent = res.page.title;
-        history.replaceState(null, "", "#" + encodeURI(res.page.path));
-        markActiveRow();
-        renderCrumbs();
-      }
     } catch (err) {
       toast(err.message, "error");
       renderTree();
@@ -2677,6 +2816,7 @@ function openWorkspaceMenu(x, y) {
     { label: "Reveal in Finder", icon: "external", action: () => reveal("") },
     { label: "Trash…", icon: "trash", action: openTrash },
     { label: "Link diagnostics…", icon: "link", action: openLinkDiagnostics },
+    ...(state.pendingLinkPlans.size ? [{label: "Review link updates…",icon:"link",action:reviewLinkUpdates}] : []),
     "-",
     { label: state.theme === "dark" ? "Light mode" : "Dark mode", icon: state.theme === "dark" ? "sun" : "moon", action: toggleTheme },
     { label: "New page", icon: "plus", hint: "⌘N", action: () => createPage() },
