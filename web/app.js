@@ -34,6 +34,7 @@ const state = {
   conflict: false,
   saving: false,
   savePromise: null,
+  viewPromise: null,
   saveTimer: 0,
   editRevision: 0,
   pageEpoch: 0,
@@ -567,7 +568,7 @@ async function openPage(path, { line = null } = {}) {
 }
 
 async function reloadFromDisk({ discard = false } = {}) {
-  if (!state.page || state.saving) return false;
+  if (!state.page || state.saving || state.viewPromise) return false;
   const epoch = state.pageEpoch;
   const revision = state.editRevision;
   const seq = state.openSeq;
@@ -578,7 +579,7 @@ async function reloadFromDisk({ discard = false } = {}) {
     // An explicit Reload discards the edits that existed when it was clicked,
     // not new keystrokes or another page opened while the GET was in flight.
     if (epoch !== state.pageEpoch || seq !== state.openSeq ||
-        revision !== state.editRevision || state.saving ||
+        revision !== state.editRevision || state.saving || state.viewPromise ||
         (!discard && (state.dirty || blocks?.isEditing?.()))) return false;
     replacePage(data.page, data.backlinks || []);
     renderPage();
@@ -701,6 +702,7 @@ function dbCtx() {
     refreshTree: () => {
       refreshTree(false);
     },
+    saveView: (path, patch) => saveDatabaseView(path, patch),
     deleteRow: async (row) => {
       await deletePath(row.path, false);
       await state.db?._refresh?.();
@@ -843,7 +845,12 @@ function sameFields(a, b) {
 
 function currentPayload(force) {
   const p = state.page;
-  return { path: p.path, ...editableFields(p), expectMod: force ? 0 : p.modTime };
+  return {
+    path: p.path, ...editableFields(p),
+    expectMod: force ? 0 : p.modTime,
+    expectRevision: force ? "" : p.revision || "",
+    requireExisting: true,
+  };
 }
 
 function sameSession(epoch, path) {
@@ -858,7 +865,13 @@ async function provedQuiet(path, epoch) {
   if (!sameSession(epoch, path)) return false;
   try {
     const data = await api("/api/page?path=" + encodeURIComponent(path));
-    if (!sameSession(epoch, path) || !sameFields(editableFields(data.page), state.savedFields)) return false;
+    if (!sameSession(epoch, path)) return false;
+    // Never adopt a different content revision based on the parsed editable
+    // fields alone: unknown frontmatter or other bytes may have changed.
+    if (state.page.revision
+      ? state.page.revision !== data.page.revision
+      : !sameFields(editableFields(data.page), state.savedFields)) return false;
+    state.page.revision = data.page.revision;
     state.page.modTime = data.page.modTime;
     state.page.size = data.page.size;
     return true;
@@ -873,6 +886,14 @@ async function provedQuiet(path, epoch) {
  * because an earlier generation was acknowledged.
  */
 function savePage({ force = false } = {}) {
+  if (state.viewPromise) {
+    const pending = state.viewPromise;
+    const epoch = state.pageEpoch;
+    return pending.then(() => {
+      if (state.viewPromise === pending) state.viewPromise = null;
+      return epoch === state.pageEpoch ? savePage({ force }) : false;
+    }, () => false);
+  }
   if (state.savePromise) {
     // Keep my version is an explicit decision. If a write is still finishing,
     // apply that decision only to the same editor session and only if necessary.
@@ -899,6 +920,40 @@ async function flushPendingSave() {
   // A microtask may have queued another edit as the previous drain finished.
   if (state.dirty) return flushPendingSave();
   return true;
+}
+
+// Database view settings modify the active Markdown file just like a body
+// save. Serialize both lanes and acknowledge only the exact revision returned
+// by the server, without replacing newer local description/title edits.
+async function saveDatabaseView(path, patch) {
+  const epoch = state.pageEpoch;
+  if (!sameSession(epoch, path)) throw new Error("Database page changed");
+  if (!(await flushPendingSave()) || !sameSession(epoch, path)) {
+    throw new Error("Save the current page before changing its view");
+  }
+  if (state.viewPromise || state.savePromise) return saveDatabaseView(path, patch);
+  const revision = state.page.revision || "";
+  const pending = api("/api/db", {
+    method: "POST", body: { path, ...patch, expectRevision: revision },
+  }).then((data) => {
+    if (sameSession(epoch, path) && data.page) {
+      state.page.revision = data.page.revision;
+      state.page.modTime = data.page.modTime;
+      state.page.size = data.page.size;
+      state.page.props = data.page.props;
+      state.savedFields = editableFields(data.page);
+    }
+    return data.database;
+  }).catch((err) => {
+    if (sameSession(epoch, path) && err instanceof ApiError && err.code === "conflict") showConflict();
+    throw err;
+  });
+  state.viewPromise = pending;
+  try {
+    return await pending;
+  } finally {
+    if (state.viewPromise === pending) state.viewPromise = null;
+  }
 }
 
 async function drainSaves(force) {
@@ -1081,7 +1136,13 @@ function bindChrome() {
       saveExpanded();
       await refreshTree();
       if (state.page?.path === src) {
+        const changed = state.page.revision && state.page.revision !== res.page.revision;
         state.page.path = res.page.path;
+        if (changed) showConflict();
+        else {
+          state.page.revision = res.page.revision;
+          state.page.modTime = res.page.modTime;
+        }
         history.replaceState(null, "", "#" + encodeURI(res.page.path));
       }
       toast(`Moved to ${row.dataset.path || "workspace"}`);
@@ -1157,13 +1218,13 @@ function bindChrome() {
   });
 
   window.addEventListener("beforeunload", (e) => {
-    if (state.dirty || state.saving) {
+    if (state.dirty || state.saving || state.viewPromise) {
       // A closing browser cannot promise delivery of an asynchronous PUT.
       // Warn before discarding; never race a pending save with a stale stamp.
       e.preventDefault();
       e.returnValue = "";
     }
-    if (state.dirty && state.page && !state.saving && !state.conflict) {
+    if (state.dirty && state.page && !state.saving && !state.viewPromise && !state.conflict) {
       try {
         fetch(`/api/page?t=${encodeURIComponent(TOKEN)}`, {
           method: "PUT",
@@ -2223,6 +2284,8 @@ async function duplicatePage(path) {
         tags: data.page.tags,
         body: data.page.body,
         expectMod: created.page.modTime,
+        expectRevision: created.page.revision || "",
+        requireExisting: true,
       },
     });
     await refreshTree();
@@ -2293,10 +2356,15 @@ function startRename(row, path, isDir) {
       const res = await api("/api/rename", { method: "POST", body: { path, name } });
       await refreshTree();
       if (!isDir && state.page?.path === path && res.page?.path) {
+        const changed = state.page.revision && state.page.revision !== res.page.revision;
         state.page.path = res.page.path;
         state.page.title = res.page.title;
-        state.page.modTime = res.page.modTime;
-        state.savedFields = editableFields(res.page);
+        if (changed) showConflict();
+        else {
+          state.page.revision = res.page.revision;
+          state.page.modTime = res.page.modTime;
+          state.savedFields = editableFields(res.page);
+        }
         el.title.textContent = res.page.title;
         history.replaceState(null, "", "#" + encodeURI(res.page.path));
         markActiveRow();
@@ -2838,11 +2906,14 @@ function onTouched(paths) {
   touchRefreshTimer = setTimeout(async () => {
     try {
       const data = await api("/api/page?path=" + encodeURIComponent(cur));
-      if (!sameSession(epoch, cur) || state.conflict || state.saving) return;
-      if (!sameFields(editableFields(data.page), state.savedFields)) {
+      if (!sameSession(epoch, cur) || state.conflict || state.saving || state.viewPromise) return;
+      if (state.page.revision
+        ? state.page.revision !== data.page.revision
+        : !sameFields(editableFields(data.page), state.savedFields)) {
         showConflict();
         return;
       }
+      state.page.revision = data.page.revision;
       state.page.modTime = data.page.modTime;
       state.page.size = data.page.size;
     } catch {
@@ -2868,7 +2939,7 @@ function onExternalChange(paths) {
     // A file changing under an open caret is a question, not an order. Reload
     // would put the reader's sentence on the floor, so ask: the banner keeps
     // both versions and lets the person decide.
-    if (state.dirty || state.saving || blocks?.isEditing?.()) {
+    if (state.dirty || state.saving || state.viewPromise || blocks?.isEditing?.()) {
       showConflict();
     } else {
       reloadFromDisk();

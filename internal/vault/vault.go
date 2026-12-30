@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path"
@@ -58,11 +59,10 @@ type Page struct {
 	Body    string            `json:"body"`
 	Type    string            `json:"type,omitempty"`
 	Props   map[string]string `json:"props,omitempty"`
-	// Hash is the digest of the file's bytes. It exists so that "this file
-	// changed" can mean the bytes changed: a sync client that rewrites a file
-	// it did not edit, or an editor that saves without a keystroke, moves the
-	// timestamp and nothing else.
-	Hash string `json:"-"`
+	// Hash is the SHA-256 revision of the complete file, including frontmatter.
+	// It is independent of the modification timestamp (a byte-identical touch
+	// does not create a new revision). No revision history is stored.
+	Hash string `json:"revision,omitempty"`
 }
 
 func New(root string) (*Vault, error) {
@@ -203,14 +203,24 @@ func (v *Vault) readLocked(rel string) (Page, error) {
 	if err != nil {
 		return Page{}, err
 	}
-	st, err := os.Stat(abs)
+	f, err := os.Open(abs)
 	if err != nil {
+		if os.IsNotExist(err) {
+			return Page{}, ErrNotFound
+		}
+		return Page{}, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return Page{}, err
+	}
+	if !st.Mode().IsRegular() {
 		return Page{}, ErrNotFound
 	}
-	if st.IsDir() {
-		return Page{}, ErrNotFound
-	}
-	raw, err := os.ReadFile(abs)
+	// Read bytes and their metadata from the same open file. An editor may
+	// replace the path between a separate Stat and ReadFile.
+	raw, err := io.ReadAll(f)
 	if err != nil {
 		return Page{}, err
 	}
@@ -249,97 +259,178 @@ func HashBytes(raw []byte) string {
 }
 
 type WriteInput struct {
-	Path     string   `json:"path"`
-	Title    string   `json:"title"`
-	Icon     string   `json:"icon"`
-	Tags     []string `json:"tags"`
-	Body     string   `json:"body"`
-	Expect   int64    `json:"expectMod"` // 0 = force
-	NoRename bool     `json:"noRename"`
+	Path            string   `json:"path"`
+	Title           string   `json:"title"`
+	Icon            string   `json:"icon"`
+	Tags            []string `json:"tags"`
+	Body            string   `json:"body"`
+	Expect          int64    `json:"expectMod"`                 // legacy, 0 = no timestamp precondition
+	ExpectRevision  string   `json:"expectRevision,omitempty"`  // SHA-256, takes precedence over expectMod
+	RequireExisting bool     `json:"requireExisting,omitempty"` // even an explicit overwrite must not recreate a missing page
+	NoRename        bool     `json:"noRename"`
 }
 
 // Write saves a page, renaming its file if the title changed (the filename is
 // the canonical title, like Obsidian). It returns the page as stored, whose
 // Path may differ from the requested one after a rename.
 func (v *Vault) Write(in WriteInput) (Page, error) {
-	v.mu.Lock()
-	defer v.mu.Unlock()
+	unlock, err := v.lockWrite()
+	if err != nil {
+		return Page{}, err
+	}
+	defer unlock()
 
 	abs, rel, err := v.resolve(in.Path)
 	if err != nil {
 		return Page{}, err
 	}
-	exists := false
-	if s, err := os.Stat(abs); err == nil {
-		exists = true
-		if s.IsDir() {
-			return Page{}, ErrInvalid
-		}
-		if in.Expect > 0 && s.ModTime().UnixMilli() != in.Expect {
-			return Page{}, ErrConflict
-		}
-	}
 	if !strings.EqualFold(filepath.Ext(rel), ".md") {
 		return Page{}, ErrInvalid
 	}
-
-	var prev Meta
-	var prevBody string
-	if exists {
-		if raw, err := os.ReadFile(abs); err == nil {
-			prev, prevBody = splitFrontmatter(string(raw))
+	raw, info, err := readForWrite(abs)
+	if err != nil {
+		if os.IsNotExist(err) && (in.ExpectRevision != "" || in.Expect > 0 || in.RequireExisting) {
+			return Page{}, ErrConflict
 		}
+		return Page{}, err
+	}
+	exists := info != nil
+	if !exists && (in.ExpectRevision != "" || in.Expect > 0 || in.RequireExisting) {
+		return Page{}, ErrConflict
+	}
+	if in.ExpectRevision != "" {
+		if in.ExpectRevision != HashBytes(raw) {
+			return Page{}, ErrConflict
+		}
+	} else if exists && in.Expect > 0 && info.ModTime().UnixMilli() != in.Expect {
+		return Page{}, ErrConflict
 	}
 
-	// Rename to match the title.
+	var meta Meta
+	if exists {
+		meta, _ = splitFrontmatter(string(raw))
+	}
+
+	// Compute the destination without moving the original yet. The revision
+	// must be checked before any path or content changes occur.
+	target := rel
 	if in.Title != "" && !in.NoRename {
 		want := sanitizeName(in.Title)
-		cur := titleOf(rel)
-		if want != "" && want != cur {
-			dir := path.Dir(rel)
-			target := want + ".md"
-			if dir != "." && dir != "" {
-				target = dir + "/" + target
-			}
-			if target != rel {
-				target = v.uniqueRel(dir, want, ".md", rel)
-				if exists {
-					if err := os.Rename(abs, v.abs(target)); err != nil {
-						return Page{}, err
-					}
-				}
-				rel = target
-				abs = v.abs(target)
-			}
+		if want != "" && want != titleOf(rel) {
+			target = v.uniqueRel(path.Dir(rel), want, ".md", rel)
 		}
 	}
+	targetAbs := v.abs(target)
 
-	meta := prev
 	meta.Icon = in.Icon
 	meta.Tags = in.Tags
 	if meta.Created == 0 {
 		meta.Created = time.Now().UnixNano()
 	}
 	meta.Updated = time.Now().UnixNano()
-	// Drop frontmatter keys that were edited externally into body duplicates?
-	// Not needed: we rewrite the whole document.
-	_ = prevBody
-
 	body := strings.TrimRight(in.Body, "\n")
 	if body != "" {
 		body += "\n"
 	}
 	content := meta.render() + "\n" + body
 
-	if err := v.writeAtomic(abs, content); err != nil {
+	oldRevision := ""
+	if exists {
+		oldRevision = HashBytes(raw)
+	}
+	moved := false
+	// Recheck the actual bytes at commit time, after preparing the temp file.
+	// Other Collector/MCP writers are serialized by the OS lock; an external
+	// editor that does not use it can still race the final filesystem operation.
+	err = v.writeAtomicChecked(targetAbs, content, func() error {
+		if err := checkWriteRevision(abs, oldRevision); err != nil {
+			return err
+		}
+		if target != rel {
+			// A case-only rename aliases the original file on case-insensitive
+			// filesystems. A different existing target must never be replaced.
+			alias := false
+			if exists && strings.EqualFold(rel, target) {
+				if targetInfo, err := os.Stat(targetAbs); err == nil {
+					alias = os.SameFile(info, targetInfo)
+				}
+			}
+			if !alias {
+				if err := checkWriteRevision(targetAbs, ""); err != nil {
+					return err
+				}
+			}
+			if exists {
+				if err := os.Rename(abs, targetAbs); err != nil {
+					return err
+				}
+				moved = true
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		// A failed replacement after a rename must leave the original bytes
+		// reachable. Roll back the filename only if neither path was changed.
+		if moved && checkWriteRevision(abs, "") == nil && checkWriteRevision(targetAbs, oldRevision) == nil {
+			_ = os.Rename(targetAbs, abs)
+		}
 		return Page{}, err
 	}
-	return v.readLocked(rel)
+	return v.readLocked(target)
 }
 
-// writeAtomic replaces a file's contents via a temp file in the same
-// directory, so an interrupted write never truncates the original.
-func (v *Vault) writeAtomic(abs, content string) error {
+// readForWrite refuses non-regular files and distinguishes a genuinely absent
+// path from permission or I/O errors. A read error must never become a new file.
+func readForWrite(abs string) ([]byte, os.FileInfo, error) {
+	st, err := os.Lstat(abs)
+	if os.IsNotExist(err) {
+		return nil, nil, nil
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	if !st.Mode().IsRegular() {
+		return nil, nil, ErrInvalid
+	}
+	f, err := os.Open(abs)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, nil, err
+	}
+	raw, err := io.ReadAll(f)
+	return raw, info, err
+}
+
+// An empty revision means the path was absent when the operation began.
+func checkWriteRevision(abs, revision string) error {
+	raw, info, err := readForWrite(abs)
+	if err != nil {
+		// A path that was replaced by a directory or symlink is a conflict,
+		// not permission to overwrite or follow it.
+		if errors.Is(err, ErrInvalid) || os.IsNotExist(err) {
+			return ErrConflict
+		}
+		return err
+	}
+	if revision == "" {
+		if info != nil {
+			return ErrConflict
+		}
+	} else if info == nil || HashBytes(raw) != revision {
+		return ErrConflict
+	}
+	return nil
+}
+
+// writeAtomicChecked prepares a same-directory temp file, checks the
+// precondition immediately before the atomic replacement and removes the temp
+// file on failure. A writer that does not share the lock is not fully atomic.
+func (v *Vault) writeAtomicChecked(abs, content string, check func() error) error {
 	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
 		return err
 	}
@@ -348,25 +439,28 @@ func (v *Vault) writeAtomic(abs, content string) error {
 		return err
 	}
 	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
 	if _, err := tmp.WriteString(content); err != nil {
-		tmp.Close()
-		os.Remove(tmpName)
+		_ = tmp.Close()
 		return err
 	}
 	if err := tmp.Close(); err != nil {
-		os.Remove(tmpName)
 		return err
 	}
-	if err := os.Rename(tmpName, abs); err != nil {
-		os.Remove(tmpName)
-		return err
+	if check != nil {
+		if err := check(); err != nil {
+			return err
+		}
 	}
-	return nil
+	return os.Rename(tmpName, abs)
 }
 
 func (v *Vault) Create(dir, title, kind string) (Page, error) {
-	v.mu.Lock()
-	defer v.mu.Unlock()
+	unlock, err := v.lockWrite()
+	if err != nil {
+		return Page{}, err
+	}
+	defer unlock()
 
 	dirRel, err := v.cleanDir(dir)
 	if err != nil {
@@ -399,15 +493,26 @@ func (v *Vault) Create(dir, title, kind string) (Page, error) {
 	}
 	now := time.Now().UnixNano()
 	meta := Meta{Created: now, Updated: now}
-	if err := os.WriteFile(abs, []byte(meta.render()+"\n"), 0o644); err != nil {
+	f, err := os.OpenFile(abs, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	if err != nil {
+		return Page{}, err
+	}
+	if _, err := f.WriteString(meta.render() + "\n"); err != nil {
+		_ = f.Close()
+		return Page{}, err
+	}
+	if err := f.Close(); err != nil {
 		return Page{}, err
 	}
 	return v.readLocked(rel)
 }
 
 func (v *Vault) Rename(rel, newName string) (Page, error) {
-	v.mu.Lock()
-	defer v.mu.Unlock()
+	unlock, err := v.lockWrite()
+	if err != nil {
+		return Page{}, err
+	}
+	defer unlock()
 
 	abs, clean, err := v.resolve(rel)
 	if err != nil {
@@ -444,8 +549,11 @@ func (v *Vault) Rename(rel, newName string) (Page, error) {
 }
 
 func (v *Vault) Move(rel, newDir string) (Page, error) {
-	v.mu.Lock()
-	defer v.mu.Unlock()
+	unlock, err := v.lockWrite()
+	if err != nil {
+		return Page{}, err
+	}
+	defer unlock()
 
 	abs, clean, err := v.resolve(rel)
 	if err != nil {
@@ -477,8 +585,11 @@ func (v *Vault) Move(rel, newDir string) (Page, error) {
 }
 
 func (v *Vault) Delete(rel string) error {
-	v.mu.Lock()
-	defer v.mu.Unlock()
+	unlock, err := v.lockWrite()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 
 	abs, clean, err := v.resolve(rel)
 	if err != nil {

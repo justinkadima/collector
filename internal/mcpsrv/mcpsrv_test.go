@@ -306,3 +306,41 @@ func TestQueryDatabaseAndListing(t *testing.T) {
 		t.Errorf("vault_info = %s", info)
 	}
 }
+
+func TestUpdateHonoursContentRevision(t *testing.T) {
+	v, ix := fixture(t)
+	cs := connect(t, v, ix)
+	_, _, page := call(t, cs, "read_page", map[string]any{"path": "Scratch.md"})
+	revision, ok := page["revision"].(string)
+	if !ok || len(revision) != 64 {
+		t.Fatalf("missing revision: %v", page)
+	}
+	path := filepath.Join(v.Root(), "Scratch.md")
+	st, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("External same-millisecond edit"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, st.ModTime(), st.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	res, out, _ := call(t, cs, "update_page", map[string]any{
+		"path": "Scratch.md", "body": "clobber", "revision": revision, "modTime": page["modTime"],
+	})
+	if !res.IsError {
+		t.Fatalf("stale revision accepted: %s", out)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil || string(raw) != "External same-millisecond edit" {
+		t.Fatalf("external edit lost: %q %v", raw, err)
+	}
+	_, _, fresh := call(t, cs, "read_page", map[string]any{"path": "Scratch.md"})
+	res, out, updated := call(t, cs, "update_page", map[string]any{
+		"path": "Scratch.md", "body": "updated", "revision": fresh["revision"],
+	})
+	if res.IsError || updated["revision"] == fresh["revision"] {
+		t.Fatalf("valid revision update failed: %s", out)
+	}
+}

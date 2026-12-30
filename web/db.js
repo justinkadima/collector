@@ -214,10 +214,9 @@ export function renderDatabase(host, db, ctx) {
 }
 
 async function setView(db, ctx, patch) {
-  Object.assign(db, patch);
   try {
-    const data = await api("/api/db", { method: "POST", body: { path: db.path, ...patch } });
-    Object.assign(db, data.database);
+    const next = await ctx.saveView(db.path, patch);
+    Object.assign(db, next);
   } catch (err) {
     ctx.toast(err.message, "error");
   }

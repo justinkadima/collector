@@ -6,6 +6,23 @@ tags; the app prints the same number with `collector -version`.
 Nothing here has ever rewritten a page it wasn't asked to. When a release
 changes the markdown grammar it says so, and the old shape keeps working.
 
+## Unreleased (0.8)
+
+**Files:** no file-format migration. An empty per-vault advisory `write.lock`
+coordinates Collector and MCP writes; Markdown remains the source of truth.
+
+- Safe offline `collector reindex -w /path/to/vault` rebuilds only the derived
+  search tables. The documentation now explicitly distinguishes those
+  disposable SQLite files from the user-owned trash and attachments.
+- Page saves and MCP edits now support a content revision (SHA-256 of the
+  complete file), so same-millisecond edits and metadata changes cannot be
+  mistaken for an unchanged page. Guarded updates refuse missing paths.
+  Legacy timestamp clients remain compatible; local Collector writers use an
+  OS lock and recheck bytes before replacing a file. Independent filesystem
+  writers are not coordinated by that lock.
+- Database view changes and description saves share revision acknowledgements,
+  so an in-flight metadata write does not discard a newer local text edit.
+
 ## 0.7.6 — 2026-12-30
 
 **Files:** no format or migration changes. Saves still write the same Markdown

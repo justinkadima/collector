@@ -1,5 +1,5 @@
 ---
-status: backlog
+status: ready
 milestone: 0.8
 priority: P0
 rank: 4
@@ -16,4 +16,4 @@ depends: R01
 
 ## Evidence
 
-Pending implementation and verification.
+Pending implementation and verification. Existing Delete builds the destination from second-resolution UTC time plus the original relative path. Check and prevent repeat deletions of the same path within a second from replacing prior trash contents; test non-clobber allocation and restoration.

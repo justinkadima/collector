@@ -152,8 +152,10 @@ file. Never remove the whole `.collector/` folder to rebuild search.
   handle of a block inside a selection moves the whole selection. Dragging to
   the edge of the window scrolls the page. A table is grabbed from the gutter,
   not from its own edge: there the handles belong to its rows and columns.
-- Autosave, with an optimistic-concurrency check so an edit made in vim doesn't
-  get clobbered.
+- Autosave uses a SHA-256 content revision of the complete Markdown file,
+  including frontmatter, not only its modification time. A stale revision or
+  missing file is a conflict; newer edits stay in the editor instead of being
+  overwritten or silently recreating a moved or deleted file.
 - `[[Wiki links]]` resolve by path or by name, and every page shows its
   backlinks. `⌘`-click or plain click opens them in place.
 - Typing `[[` opens a page browser at the caret: every
@@ -330,15 +332,29 @@ in about a second.
 
 Two things keep agents honest, both borrowed from the app itself:
 
-- **`read_page` returns `modTime`, `update_page` accepts it.** Pass it back and a
-  write that would clobber a concurrent edit fails instead (the same
-  optimistic-concurrency rule the UI uses).
+- **`read_page` returns `revision` (SHA-256 of the complete file).** Pass it
+  to `update_page` to reject a changed or missing file, even if the modification
+  timestamp is unchanged. The older `modTime` parameter is still accepted
+  when no revision is supplied; it has millisecond granularity, so revision
+  is preferred. A mutation without either precondition remains compatible with
+  older clients, but still checks the content read during that operation.
 - **Appending is the default way to add text.** `append_to_page` re-reads and
-  retries on contention, so "add this to my notes" can't eat the page.
+  retries on revision contention, preserving existing text.
 
 Delete never unlinks, paths are vault-relative (`Projects/Roadmap.md`), and the
 index is rebuilt on startup — the vault may have changed while nothing was
 watching it, and search should not lie.
+
+Collector instances and MCP servers on the same local filesystem serialize
+mutations with an OS advisory lock on an empty `.collector/write.lock` file.
+It contains no note content and must not be removed while a process is using
+the vault. The UI sends `expectRevision` (preferred) with each page save;
+`expectMod` remains a legacy precondition. The explicit Keep my version
+action can overwrite a changed existing page, but does not recreate a removed
+path. Before an atomic file replacement the app checks the original bytes again.
+External editors and sync clients do not take Collector's lock, so this is
+optimistic protection, not a distributed lock or a guarantee against an edit
+that lands in the final filesystem-operation window.
 
 Point a client at it:
 
@@ -385,7 +401,7 @@ web/                    the UI: no framework, no build step, ES modules
 `scripts/` holds the two macOS chores: `icon.sh` (SVG → PNG + ICNS) and
 `bundle.sh` (build → `dist/Collector.app`).
 
-The API is small and local: bootstrap, tree, page read/write (with `expectMod`
+The API is small and local: bootstrap, tree, page read/write (with `expectRevision` or legacy `expectMod`
 for conflicts), rename, move, delete, search, resolve, database read/view/cell
 writes, attachment copy/upload, bookmark title lookup, export, the agenda (a
 date range of events, read out of the fences), and a change stream. Every request carries a random per-run token, which is injected into the

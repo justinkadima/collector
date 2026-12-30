@@ -51,7 +51,7 @@ func New(v *vault.Vault, ix *index.Index) *mcp.Server {
 		Instructions: "This server is a markdown notes vault. One page is one .md file; " +
 			"the filename is the title and metadata lives in YAML frontmatter. " +
 			"Start with search_pages or list_pages, read a page before editing it, " +
-			"and prefer append_to_page over update_page so you cannot lose text. " +
+			"and prefer append_to_page for additions; pass the content revision when replacing text. " +
 			"Paths are vault-relative, e.g. 'Projects/Roadmap.md'.",
 	})
 
@@ -76,7 +76,7 @@ func New(v *vault.Vault, ix *index.Index) *mcp.Server {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name: "read_page",
 		Description: "Read one page: its frontmatter fields (icon, tags, type, ...), its markdown " +
-			"body, its backlinks, and modTime. Pass modTime back to update_page to prove you " +
+			"body, its backlinks, content revision and legacy modTime. Pass revision back to update_page to prove you " +
 			"edited the version you read.",
 	}, s.readPage)
 
@@ -95,7 +95,7 @@ func New(v *vault.Vault, ix *index.Index) *mcp.Server {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name: "update_page",
 		Description: "Rewrite a page's body and/or metadata (title, icon, tags). Omit a field to " +
-			"leave it alone. Pass the modTime from read_page to fail instead of clobbering a " +
+			"leave it alone. Pass the content revision from read_page to fail instead of clobbering a " +
 			"concurrent edit; omit it to force.",
 	}, s.updatePage)
 
@@ -146,12 +146,13 @@ type appendIn struct {
 }
 
 type updateIn struct {
-	Path    string   `json:"path" jsonschema:"vault-relative page path"`
-	Body    *string  `json:"body,omitempty" jsonschema:"replacement markdown body; omit to keep"`
-	Title   *string  `json:"title,omitempty" jsonschema:"new title; renames the file"`
-	Icon    *string  `json:"icon,omitempty" jsonschema:"new emoji"`
-	Tags    []string `json:"tags,omitempty" jsonschema:"replacement tag list"`
-	ModTime int64    `json:"modTime,omitempty" jsonschema:"modTime from read_page; 0 forces the write"`
+	Path     string   `json:"path" jsonschema:"vault-relative page path"`
+	Body     *string  `json:"body,omitempty" jsonschema:"replacement markdown body; omit to keep"`
+	Title    *string  `json:"title,omitempty" jsonschema:"new title; renames the file"`
+	Icon     *string  `json:"icon,omitempty" jsonschema:"new emoji"`
+	Tags     []string `json:"tags,omitempty" jsonschema:"replacement tag list"`
+	ModTime  int64    `json:"modTime,omitempty" jsonschema:"legacy modTime from read_page; 0 omits timestamp precondition"`
+	Revision string   `json:"revision,omitempty" jsonschema:"preferred content revision from read_page; takes precedence over modTime and rejects changed or removed files"`
 }
 
 type deleteIn struct {
@@ -173,6 +174,7 @@ type pageOut struct {
 	Props     any      `json:"props,omitempty"`
 	Body      string   `json:"body"`
 	ModTime   int64    `json:"modTime"`
+	Revision  string   `json:"revision"`
 	Updated   string   `json:"updated,omitempty"`
 	Backlinks []string `json:"backlinks,omitempty"`
 	Renamed   bool     `json:"renamed,omitempty"`
@@ -271,14 +273,15 @@ func (s *server) readPage(ctx context.Context, _ *mcp.CallToolRequest, in readIn
 		return nil, nil, notFound(in.Path, err)
 	}
 	out := pageOut{
-		Path:    p.Path,
-		Title:   p.Title,
-		Icon:    p.Icon,
-		Tags:    p.Tags,
-		Type:    p.Type,
-		Body:    p.Body,
-		ModTime: p.ModTime,
-		Updated: stamp(p.Updated),
+		Path:     p.Path,
+		Title:    p.Title,
+		Icon:     p.Icon,
+		Tags:     p.Tags,
+		Type:     p.Type,
+		Body:     p.Body,
+		ModTime:  p.ModTime,
+		Revision: p.Hash,
+		Updated:  stamp(p.Updated),
 	}
 	if len(p.Props) > 0 {
 		out.Props = p.Props
@@ -302,12 +305,13 @@ func (s *server) createPage(ctx context.Context, _ *mcp.CallToolRequest, in crea
 	}
 	if body := strings.TrimSpace(in.Body); body != "" || in.Icon != "" {
 		next, err := s.v.Write(vault.WriteInput{
-			Path:   p.Path,
-			Title:  p.Title,
-			Icon:   in.Icon,
-			Tags:   p.Tags,
-			Body:   in.Body,
-			Expect: p.ModTime,
+			Path:            p.Path,
+			Title:           p.Title,
+			Icon:            in.Icon,
+			Tags:            p.Tags,
+			Body:            in.Body,
+			ExpectRevision:  p.Hash,
+			RequireExisting: true,
 		})
 		if err != nil {
 			return nil, nil, err
@@ -315,7 +319,7 @@ func (s *server) createPage(ctx context.Context, _ *mcp.CallToolRequest, in crea
 		p = next
 	}
 	s.reindex(p.Path)
-	return nil, pageOut{Path: p.Path, Title: p.Title, Icon: p.Icon, Body: p.Body, ModTime: p.ModTime}, nil
+	return nil, pageOut{Path: p.Path, Title: p.Title, Icon: p.Icon, Body: p.Body, ModTime: p.ModTime, Revision: p.Hash}, nil
 }
 
 func (s *server) appendToPage(ctx context.Context, _ *mcp.CallToolRequest, in appendIn) (*mcp.CallToolResult, any, error) {
@@ -336,13 +340,14 @@ func (s *server) appendToPage(ctx context.Context, _ *mcp.CallToolRequest, in ap
 		}
 		body += chunk + "\n"
 		next, err := s.v.Write(vault.WriteInput{
-			Path:     p.Path,
-			Title:    p.Title,
-			Icon:     p.Icon,
-			Tags:     p.Tags,
-			Body:     body,
-			Expect:   p.ModTime,
-			NoRename: true,
+			Path:            p.Path,
+			Title:           p.Title,
+			Icon:            p.Icon,
+			Tags:            p.Tags,
+			Body:            body,
+			ExpectRevision:  p.Hash,
+			RequireExisting: true,
+			NoRename:        true,
 		})
 		if errors.Is(err, vault.ErrConflict) && attempt < 2 {
 			continue
@@ -360,13 +365,24 @@ func (s *server) updatePage(ctx context.Context, _ *mcp.CallToolRequest, in upda
 	if err != nil {
 		return nil, nil, notFound(in.Path, err)
 	}
+	// For legacy callers, validate the supplied timestamp against our read,
+	// then guard the read/modify/write operation using the actual bytes.
+	// A caller supplying a revision does not depend on clock granularity.
+	revision := in.Revision
+	if revision == "" {
+		if in.ModTime > 0 && cur.ModTime != in.ModTime {
+			return nil, nil, vault.ErrConflict
+		}
+		revision = cur.Hash
+	}
 	input := vault.WriteInput{
-		Path:   cur.Path,
-		Title:  cur.Title,
-		Icon:   cur.Icon,
-		Tags:   cur.Tags,
-		Body:   cur.Body,
-		Expect: in.ModTime,
+		Path:            cur.Path,
+		Title:           cur.Title,
+		Icon:            cur.Icon,
+		Tags:            cur.Tags,
+		Body:            cur.Body,
+		ExpectRevision:  revision,
+		RequireExisting: true,
 	}
 	if in.Body != nil {
 		input.Body = *in.Body
@@ -392,14 +408,15 @@ func (s *server) updatePage(ctx context.Context, _ *mcp.CallToolRequest, in upda
 		s.reindex(next.Path)
 	}
 	return nil, pageOut{
-		Path:    next.Path,
-		Title:   next.Title,
-		Icon:    next.Icon,
-		Tags:    next.Tags,
-		Type:    next.Type,
-		Body:    next.Body,
-		ModTime: next.ModTime,
-		Renamed: next.Path != prev,
+		Path:     next.Path,
+		Title:    next.Title,
+		Icon:     next.Icon,
+		Tags:     next.Tags,
+		Type:     next.Type,
+		Body:     next.Body,
+		ModTime:  next.ModTime,
+		Revision: next.Hash,
+		Renamed:  next.Path != prev,
 	}, nil
 }
 

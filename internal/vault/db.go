@@ -360,16 +360,34 @@ func sortedPropKeys(m map[string]string) []string {
 // PatchMeta sets and deletes frontmatter keys without touching the body or any
 // other key. An empty value in set deletes the key.
 func (v *Vault) PatchMeta(rel string, set map[string]string, del []string) (Page, error) {
-	v.mu.Lock()
-	defer v.mu.Unlock()
+	return v.patchMeta(rel, set, del, "")
+}
+
+// patchMeta optionally protects the revision that the caller observed, while
+// preserving the latest actual bytes outside the edited keys.
+func (v *Vault) patchMeta(rel string, set map[string]string, del []string, revision string) (Page, error) {
+	unlock, err := v.lockWrite()
+	if err != nil {
+		return Page{}, err
+	}
+	defer unlock()
 
 	abs, clean, err := v.resolve(rel)
 	if err != nil {
 		return Page{}, err
 	}
-	raw, err := os.ReadFile(abs)
+	raw, info, err := readForWrite(abs)
 	if err != nil {
+		return Page{}, err
+	}
+	if info == nil {
+		if revision != "" {
+			return Page{}, ErrConflict
+		}
 		return Page{}, ErrNotFound
+	}
+	if revision != "" && HashBytes(raw) != revision {
+		return Page{}, ErrConflict
 	}
 	src := string(raw)
 
@@ -447,7 +465,9 @@ func (v *Vault) PatchMeta(rel string, set map[string]string, del []string) (Page
 	b.WriteString("---\n")
 	b.WriteString(body)
 
-	if err := v.writeAtomic(abs, b.String()); err != nil {
+	if err := v.writeAtomicChecked(abs, b.String(), func() error {
+		return checkWriteRevision(abs, HashBytes(raw))
+	}); err != nil {
 		return Page{}, err
 	}
 	return v.readLocked(clean)
@@ -494,6 +514,23 @@ func (v *Vault) SetProp(rel, key, value string) (Page, error) {
 
 // SetView saves the database's view configuration (also frontmatter).
 func (v *Vault) SetView(rel string, kv map[string]string) (Database, error) {
+	db, _, err := v.SetViewChecked(rel, kv, "")
+	return db, err
+}
+
+// SetViewChecked returns the exact page acknowledged by the write, not a
+// later re-read that may have been changed by an independent writer.
+func (v *Vault) SetViewChecked(rel string, kv map[string]string, revision string) (Database, Page, error) {
+	cur, err := v.Read(rel)
+	if err != nil {
+		return Database{}, Page{}, err
+	}
+	if cur.Type != "database" {
+		return Database{}, Page{}, ErrInvalid
+	}
+	if revision == "" {
+		revision = cur.Hash
+	}
 	clean := map[string]string{}
 	for k, val := range kv {
 		lk := strings.ToLower(strings.TrimSpace(k))
@@ -506,10 +543,12 @@ func (v *Vault) SetView(rel string, kv map[string]string) (Database, error) {
 			}
 		}
 	}
-	if _, err := v.PatchMeta(rel, clean, nil); err != nil {
-		return Database{}, err
+	p, err := v.patchMeta(rel, clean, nil, revision)
+	if err != nil {
+		return Database{}, Page{}, err
 	}
-	return v.DatabaseOf(rel)
+	db, err := v.DatabaseOf(rel)
+	return db, p, err
 }
 
 // AddRow creates a new page inside the database's folder and fills its cells.

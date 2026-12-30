@@ -497,15 +497,16 @@ func (s *Server) handleGetDB(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSetView(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		Path    string            `json:"path"`
-		View    *string           `json:"view"`
-		GroupBy *string           `json:"groupBy"`
-		Sort    *string           `json:"sort"`
-		SortDir *string           `json:"sortDir"`
-		Filter  *string           `json:"filter"`
-		Source  *string           `json:"source"`
-		Fields  *string           `json:"fields"`
-		Options map[string]string `json:"options"`
+		Path           string            `json:"path"`
+		View           *string           `json:"view"`
+		GroupBy        *string           `json:"groupBy"`
+		Sort           *string           `json:"sort"`
+		SortDir        *string           `json:"sortDir"`
+		Filter         *string           `json:"filter"`
+		Source         *string           `json:"source"`
+		Fields         *string           `json:"fields"`
+		Options        map[string]string `json:"options"`
+		ExpectRevision string            `json:"expectRevision,omitempty"`
 	}
 	if err := readJSON(r, &in); err != nil {
 		writeErr(w, err)
@@ -553,18 +554,16 @@ func (s *Server) handleSetView(w http.ResponseWriter, r *http.Request) {
 			kv["options-"+k] = strings.TrimSpace(v)
 		}
 	}
-	db, err := v.SetView(rel, kv)
+	db, p, err := v.SetViewChecked(rel, kv, in.ExpectRevision)
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
 	if ix != nil {
-		if p, err := v.Read(rel); err == nil {
-			_ = ix.Upsert(p)
-		}
+		_ = ix.Upsert(p)
 	}
 	s.markWritten(rel)
-	writeJSON(w, http.StatusOK, map[string]any{"database": db})
+	writeJSON(w, http.StatusOK, map[string]any{"database": db, "page": p})
 }
 
 func (s *Server) handleSetProp(w http.ResponseWriter, r *http.Request) {
