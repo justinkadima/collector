@@ -3131,3 +3131,5 @@ body.is-db .page-meta {
   color: var(--text);
 }
 .trash-status { padding: 8px 20px 14px; color: var(--text-soft); font-size: 13px; min-height: 1em; }
+.menu-item:disabled { opacity: .45; cursor: default; }
+.menu-item:disabled:hover { background: transparent; }

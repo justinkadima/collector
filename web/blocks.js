@@ -4,7 +4,10 @@
 // while you type. Commit, and the block renders again.
 //
 // A textarea rather than contenteditable on purpose: caret, selection, undo,
-// IME and paste are the browser's problem, not ours.
+// IME and paste are the browser's problem; page-level undo spans these
+// ephemeral textareas and is owned by the page model.
+
+import { typingGroup } from "./history.js";
 
 const BLOCK = "[data-line][data-end]";
 const LIST_LINE = /^\s*(?:[-*+]|\d+[.)])\s+/;
@@ -203,7 +206,7 @@ export function initBlocks(opts) {
     unit.classList.add("block-hidden");
     unit.parentElement.insertBefore(ta, unit.nextSibling);
 
-    edit = { unit, kind, start, end, meta, ta, orig: text, ghost: unit.dataset.ghost === "1", box };
+    edit = { unit, kind, start, end, meta, ta, orig: text, ghost: unit.dataset.ghost === "1", box, undoGroup: Symbol() };
     grow();
     follow();
     ta.focus({ preventScroll: true });
@@ -304,7 +307,7 @@ export function initBlocks(opts) {
   }
 
   /** Write the overlay's text back into the block's lines. */
-  function onInput() {
+  function onInput(event) {
     if (!edit) return;
     const { ta, kind, meta } = edit;
     const text = add(kind, meta, ta.value);
@@ -326,7 +329,7 @@ export function initBlocks(opts) {
     const col = before.length - (before.lastIndexOf("\n") + 1);
     const pos = offsetIn(next, start + li, col + prefixLen(kind, meta, li));
     edit.end = start + blockLines.length;
-    commit(next, true);
+    commit(next, true, typingGroup(event, edit.undoGroup));
     onCaret?.(pos);
     grow();
   }

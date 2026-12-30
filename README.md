@@ -129,6 +129,12 @@ file. Never remove the whole `.collector/` folder to rebuild search.
 ## What it does
 
 - Sidebar tree with inline rename, drag-to-move, new page/folder, trash.
+- Page-body undo/redo across blocks, table cells, drags and tasks: Ctrl/⌘+Z,
+  Ctrl/⌘+Shift+Z (also Ctrl+Y), or the page menu. Rapid typing is grouped.
+  History is limited to 100 edits and 16 MiB of prior/future text in memory,
+  scoped to the current page editing session; it resets on navigation, disk
+  reload, or a content conflict. It does not undo metadata, external writes,
+  or delete attachment files when undoing their links.
 - **The page is the editor.** There is no read mode and no write mode: click a
   block and it becomes a text field laid exactly over it — same font, same size,
   same place — with its markdown markers (`## `, `- `, the fences) hidden while

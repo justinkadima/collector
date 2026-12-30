@@ -19,3 +19,5 @@ depends: R02, R03, R04, R06
 Pending implementation and verification.
 
 R02 browser discovery (2026-12-30): immediately recreating a just-deleted folder externally (with a new Markdown file inside) left the tree without the folder for over five seconds; a page reload recovered it. Investigate own-write suppression for folder paths in watcher applyExternalChanges, and test external delete/recreate separately. R02 has its own explicit tree/index refresh on restore.
+
+Additional source-traced risk (not yet independently reproduced): a lone directory move-in event registers child watches but does not index Markdown already present; a directory removal removes only the exact path index key. Test root-event-only subtree move-in/out, including search, backlinks and calendar consistency before reload; preserve unrelated dirty editor text.

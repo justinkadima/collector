@@ -44,12 +44,16 @@ python3 -m playwright install chromium
 CGO_ENABLED=0 go build -o collector .
 python3 scripts/test-save-queue.py ./collector
 python3 scripts/test-trash.py ./collector
+python3 scripts/test-undo.py ./collector
+node scripts/test-history.mjs
 ```
 
 It exercises delayed acknowledgements, navigation, failed writes, title/icon
 changes, renames, workspace switches and metadata conflicts. The trash suite
 checks real folder/page deletion and restoration, collisions, legacy trash,
-attachments, search and links. Use
+attachments, search and links. The page-history suite covers actual typing,
+structural edits, cells, tasks, drag gestures, save acknowledgements, external
+conflicts and session isolation. Unit tests pin coalescing and storage bounds. Use
 `--chromium /path/to/chromium` to select an existing browser.
 
 ## How to send a change

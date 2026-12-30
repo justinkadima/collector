@@ -3,6 +3,7 @@ import { icon } from "./icons.js";
 import { renderMarkdown, renderInline, toggleTask, escapeHtml } from "./markdown.js";
 import {
   initCells,
+  finishActiveCell,
   startCellEdit,
   openCellMenu,
   showRowGrip,
@@ -16,6 +17,7 @@ import { initBlocks } from "./blocks.js";
 import { initEvents, askEvent, insertBlock, editTitle } from "./events.js";
 import { initCalendar, toggleCalendar, refreshCalendar } from "./calendar.js";
 import { autoResize, caretCoords } from "./editor.js";
+import { BodyHistory, typingGroup } from "./history.js";
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -58,6 +60,7 @@ let blocks = null;
 function caretBox() {
   return blocks?.caretBox() || caretCoords(el.editor, el.editor.selectionStart);
 }
+const pageHistory = new BodyHistory();
 let overlay = null;
 let menu = null;
 let slash = { open: false, start: 0, query: "", items: [], sel: 0, node: null };
@@ -521,6 +524,7 @@ function replacePage(page, backlinks = []) {
   state.saveTimer = 0;
   ++state.pageEpoch;
   state.page = page;
+  pageHistory.reset(page?.body || "");
   state.backlinks = backlinks;
   state.savedFields = page ? editableFields(page) : null;
   state.dirty = false;
@@ -580,7 +584,7 @@ async function reloadFromDisk({ discard = false } = {}) {
     // not new keystrokes or another page opened while the GET was in flight.
     if (epoch !== state.pageEpoch || seq !== state.openSeq ||
         revision !== state.editRevision || state.saving || state.viewPromise ||
-        (!discard && (state.dirty || blocks?.isEditing?.()))) return false;
+        (!discard && (state.dirty || blocks?.isEditing?.() || $(".cell-editing")))) return false;
     replacePage(data.page, data.backlinks || []);
     renderPage();
     el.scroller.scrollTop = keepScroll;
@@ -686,9 +690,10 @@ function editDbDescription(node) {
   autoResize(ta);
   ta.focus();
   ta.setSelectionRange(ta.value.length, ta.value.length);
-  ta.oninput = () => {
+  const undoGroup = Symbol();
+  ta.oninput = (event) => {
     state.page.body = ta.value;
-    markDirtyAndSave();
+    scheduleSave(650, typingGroup(event, undoGroup));
     autoResize(ta);
   };
   ta.onblur = () => renderDbDescription();
@@ -815,7 +820,10 @@ function updateSaveState(kind) {
   el.saveState.style.color = kind === "error" || kind === "conflict" ? "#eb5757" : "";
 }
 
-function scheduleSave(delay = 650) {
+function scheduleSave(delay = 650, undoGroup = null) {
+  const body = state.page?.body || "";
+  if (state.conflict) pageHistory.reset(body);
+  else pageHistory.record(body, undoGroup);
   ++state.editRevision;
   state.dirty = true;
   if (!state.conflict) updateSaveState("saving");
@@ -916,6 +924,7 @@ function savePage({ force = false } = {}) {
 
 async function flushPendingSave() {
   if (!state.page) return true;
+  finishActiveCell();
   if (!(await savePage())) return false;
   // A microtask may have queued another edit as the previous drain finished.
   if (state.dirty) return flushPendingSave();
@@ -1037,6 +1046,8 @@ async function drainSaves(force) {
 
 function showConflict() {
   state.conflict = true;
+  // Do not retain pre-conflict snapshots across an external revision.
+  pageHistory.reset(state.page?.body || "");
   updateSaveState("conflict");
   el.banner.classList.remove("hidden");
   el.banner.innerHTML = `<span>This file was changed on disk.</span><span class="spacer"></span>
@@ -1257,15 +1268,85 @@ function setSidebarWidth(w, persist = true) {
  * string buffer, the rendered page is the view. A change that did not come from
  * the block editor re-renders the page and puts the caret back.
  */
-function commitBody(next, { fromBlock = false, rerender = false } = {}) {
+function commitBody(next, { fromBlock = false, rerender = false, undoGroup = null } = {}) {
   if (!state.page || next === state.page.body) return;
   state.page.body = next;
   el.editor.value = next;
-  scheduleSave();
+  scheduleSave(650, undoGroup);
   if (!fromBlock) blocks?.refresh(rerender);
 }
 
+function applyPageHistory(redo = false) {
+  if (!state.page) return;
+  if (state.conflict) {
+    toast("Resolve the disk conflict before undoing or redoing edits.", "error");
+    return;
+  }
+  finishActiveCell();
+  const previous = state.page.body || "";
+  const next = pageHistory.step(redo);
+  if (next === null) return;
+  // Restore the changed region, not the text from an unrelated focused block.
+  let first = 0;
+  while (first < previous.length && first < next.length && previous[first] === next[first]) first++;
+  let suffix = 0;
+  while (suffix < previous.length - first && suffix < next.length - first &&
+    previous[previous.length - 1 - suffix] === next[next.length - 1 - suffix]) suffix++;
+  const caret = next.length - suffix;
+  const y = el.scroller.scrollTop;
+  closeLinker();
+  closeSlash();
+  closeMenu();
+  state.page.body = next;
+  el.editor.value = next;
+  el.editor.setSelectionRange(caret, caret);
+  // History has already stepped to this body; scheduleSave won't record it
+  // as a new edit or discard the redo stack. R04's revision guard still runs.
+  scheduleSave();
+  if (state.page.type === "database") {
+    const desc = $("#db-desc textarea");
+    if (desc) {
+      desc.value = next;
+      desc.setSelectionRange(caret, caret);
+      autoResize(desc);
+    } else renderDbDescription();
+  } else blocks?.refresh(true);
+  el.scroller.scrollTop = y;
+  renderMeta();
+}
+
+function pageHistoryTarget(target) {
+  if (!state.page || state.workspaceSwitching || overlay || document.querySelector("dialog[open], .scrim")) return false;
+  if (target?.closest?.(".block-edit, .cell-editing, .db-desc-input, #editor")) return true;
+  if (target?.closest?.("#db-view")) return false;
+  // Search, title, metadata and other form fields retain their native undo.
+  if (target?.closest?.("input:not([type=checkbox]), textarea, [contenteditable=true], [contenteditable=plaintext-only], select")) return false;
+  return target === document.body || target === document.documentElement ||
+    !!target?.closest?.("#page, #page-menu");
+}
+
+function bindPageHistory() {
+  document.addEventListener("keydown", (e) => {
+    if (!(e.metaKey || e.ctrlKey) || e.altKey || e.isComposing || !pageHistoryTarget(e.target)) return;
+    const k = e.key.toLowerCase();
+    if (k !== "z" && k !== "y") return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    applyPageHistory(k === "y" || e.shiftKey);
+  }, true);
+  // Native Edit-menu commands in a webview can arrive as beforeinput instead
+  // of a keydown. Respect regular field undo outside the page body.
+  document.addEventListener("beforeinput", (e) => {
+    if (!e.cancelable || !pageHistoryTarget(e.target) ||
+        !["historyUndo", "historyRedo"].includes(e.inputType)) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    applyPageHistory(e.inputType === "historyRedo");
+  }, true);
+}
+
 function bindEditor() {
+  bindPageHistory();
   const ta = el.editor;
 
   // Files dragged in from Finder become attachments, not a URL and not lost.
@@ -1291,7 +1372,7 @@ function bindEditor() {
   blocks = initBlocks({
     host: el.preview,
     body: () => state.page?.body ?? "",
-    commit: (next, fromBlock) => commitBody(next, { fromBlock }),
+    commit: (next, fromBlock, undoGroup) => commitBody(next, { fromBlock, undoGroup }),
     render: () => renderPreview(),
     mirror: () => el.editor,
     editable: () => !!state.page && state.page.type !== "database",
@@ -2418,7 +2499,7 @@ function openMenu(x, y, items, { className = "popover", search = false } = {}) {
       if (it === "-") return '<div class="menu-sep"></div>';
       if (it.head) return `<div class="menu-head${it.path ? " path" : ""}">${escapeHtml(it.head)}</div>`;
       actionable.push(it);
-      return `<button class="menu-item ${it.danger ? "danger" : ""}" data-key="${escapeHtml(
+      return `<button class="menu-item ${it.danger ? "danger" : ""}" ${it.disabled ? "disabled" : ""} data-key="${escapeHtml(
         it.key || ""
       )}">${it.icon ? icon(it.icon) : ""}<span>${escapeHtml(it.label)}</span>${
         it.hint ? `<span class="hint">${escapeHtml(it.hint)}</span>` : ""
@@ -2488,6 +2569,10 @@ function openPageMenu(x, y, path, isDir = false) {
       "-",
       { label: "Move to trash", icon: "trash", danger: true, action: () => deletePath(path, false) }
     );
+  }
+  if (!isDir && state.page?.path === path) {
+    items.unshift({ label: "Undo page edit", hint: "⌘Z", disabled: !pageHistory.canUndo || state.conflict, action: () => applyPageHistory() },
+      { label: "Redo page edit", hint: "⇧⌘Z", disabled: !pageHistory.canRedo || state.conflict, action: () => applyPageHistory(true) }, "-");
   }
   openMenu(x, y, items);
 }
@@ -2993,6 +3078,7 @@ function bindShortcuts() {
     }
     if (mod && e.key.toLowerCase() === "s") {
       e.preventDefault();
+      finishActiveCell();
       if (state.page && (state.dirty || state.saving)) savePage();
       else if (!state.conflict) updateSaveState("saved");
       return;
@@ -3079,7 +3165,7 @@ function onExternalChange(paths) {
     // A file changing under an open caret is a question, not an order. Reload
     // would put the reader's sentence on the floor, so ask: the banner keeps
     // both versions and lets the person decide.
-    if (state.dirty || state.saving || state.viewPromise || blocks?.isEditing?.()) {
+    if (state.dirty || state.saving || state.viewPromise || blocks?.isEditing?.() || $(".cell-editing")) {
       showConflict();
     } else {
       reloadFromDisk();

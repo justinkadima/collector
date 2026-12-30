@@ -30,6 +30,11 @@ coordinates Collector and MCP writes; Markdown remains the source of truth.
   trash remains recoverable. No automatic purge or overwrite, and symlinks are
   refused. Restored notes are reindexed for search and backlinks.
 
+- Page-body undo/redo now spans block focus, structural edits, drags, table
+  cells and task toggles. Rapid typing coalesces in bounded session memory;
+  undo/redo saves through the same revision-guarded queue and never rewinds
+  an external revision. Navigation, reload and conflicts reset history.
+
 ## 0.7.6 — 2026-12-30
 
 **Files:** no format or migration changes. Saves still write the same Markdown

@@ -16,3 +16,5 @@ depends: G09
 ## Evidence
 
 Pending implementation and verification.
+
+R03 browser observation: clicking another rendered paragraph directly while the previous block editor was open sometimes closed the existing overlay without opening the second; explicit blur followed by click worked. Verify pointer focus transitions during keyboard/accessibility polishing and distinguish old behavior from the new history implementation.

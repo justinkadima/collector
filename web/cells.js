@@ -16,6 +16,13 @@ export function initCells(hooks) {
   api = hooks;
 }
 
+// Finish pending cell text before a page-wide history operation or navigation.
+export function finishActiveCell() {
+  for (const cell of document.querySelectorAll(".cell-editing")) {
+    if (cell._cell && !cell._cell.done) finish(cell, "stay");
+  }
+}
+
 /**
  * Where the cell sits in the page source: `start`/`end` bracket everything
  * between the two pipes (padding included), `raw` is that text verbatim.
