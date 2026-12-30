@@ -35,6 +35,14 @@ coordinates Collector and MCP writes; Markdown remains the source of truth.
   undo/redo saves through the same revision-guarded queue and never rewinds
   an external revision. Navigation, reload and conflicts reset history.
 
+- Wiki links with duplicate page titles now show candidate paths rather than
+  selecting one silently; qualified paths do not fall back to a basename.
+  Workspace **Link diagnostics…** identifies missing, ambiguous and invalid
+  local links/attachments, with source navigation. Relative Markdown links
+  use actual paths, including Unicode and escaped or encoded spaces. The
+  derived backlink index is rebuilt with unambiguous targets; no note is
+  rewritten. Attachment serving refuses symlinks.
+
 ## 0.7.6 — 2026-12-30
 
 **Files:** no format or migration changes. Saves still write the same Markdown

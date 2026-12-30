@@ -81,7 +81,8 @@ func (ix *Index) migrate() error {
 		`CREATE TABLE IF NOT EXISTS links(
 			src TEXT NOT NULL,
 			dst TEXT NOT NULL,
-			dst_path TEXT NOT NULL DEFAULT ''
+			dst_path TEXT NOT NULL DEFAULT '',
+			kind TEXT NOT NULL DEFAULT 'wiki'
 		)`,
 		`CREATE TABLE IF NOT EXISTS events(
 			path TEXT NOT NULL,
@@ -107,6 +108,7 @@ func (ix *Index) migrate() error {
 	// Same for the file digest, which tells a file that changed from one a sync
 	// client merely rewrote.
 	_, _ = ix.db.Exec(`ALTER TABLE pages ADD COLUMN hash TEXT NOT NULL DEFAULT ''`)
+	_, _ = ix.db.Exec(`ALTER TABLE links ADD COLUMN kind TEXT NOT NULL DEFAULT 'wiki'`)
 	return nil
 }
 
@@ -128,6 +130,9 @@ func (ix *Index) ReplaceAll(pages []vault.Page) error {
 			return err
 		}
 	}
+	if err := resolveLinksTx(tx, ""); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
@@ -137,7 +142,19 @@ func (ix *Index) Upsert(p vault.Page) error {
 		return err
 	}
 	defer tx.Rollback()
+	var before string
+	prior := tx.QueryRow(`SELECT title FROM pages WHERE path=?`, p.Path).Scan(&before)
+	if prior != nil && prior != sql.ErrNoRows {
+		return prior
+	}
 	if err := upsertTx(tx, p); err != nil {
+		return err
+	}
+	source := p.Path
+	if prior == sql.ErrNoRows || before != p.Title {
+		source = ""
+	}
+	if err := resolveLinksTx(tx, source); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -176,17 +193,25 @@ func upsertTx(tx *sql.Tx, p vault.Page) error {
 	if _, err := tx.Exec(`DELETE FROM links WHERE src=?`, p.Path); err != nil {
 		return err
 	}
-	for _, dst := range vault.ExtractLinks(p.Body, p.Path) {
-		var dstPath string
-		base := dst
-		if i := strings.LastIndex(base, "/"); i >= 0 {
-			base = base[i+1:]
+	seen := map[string]bool{}
+	for _, ref := range vault.References(p.Body) {
+		dst := ref.Target
+		if ref.Kind == vault.FileReference {
+			continue
 		}
-		_ = tx.QueryRow(`SELECT path FROM pages
-			WHERE lower(title)=lower(?) OR path=? OR path=? OR lower(title)=lower(?)
-			ORDER BY (path=?) DESC, (lower(title)=lower(?)) DESC LIMIT 1`,
-			dst, dst, dst+".md", base, dst, base).Scan(&dstPath)
-		if _, err := tx.Exec(`INSERT INTO links(src,dst,dst_path) VALUES(?,?,?)`, p.Path, dst, dstPath); err != nil {
+		if ref.Kind == vault.PageReference {
+			var err error
+			dst, err = vault.ResolveRelative(p.Path, ref.Target)
+			if err != nil {
+				continue
+			}
+		}
+		key := ref.Kind + ":" + dst
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		if _, err := tx.Exec(`INSERT INTO links(src,dst,dst_path,kind) VALUES(?,?,?,?)`, p.Path, dst, "", ref.Kind); err != nil {
 			return err
 		}
 	}
@@ -241,17 +266,97 @@ func (ix *Index) Remove(rel string) error {
 	if _, err := tx.Exec(`DELETE FROM events WHERE path=?`, rel); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`UPDATE links SET dst_path='' WHERE dst_path=?`, rel); err != nil {
+	if err := resolveLinksTx(tx, ""); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-// Reindex recomputes dst_path for every link, e.g. after a rename.
+type queryer interface {
+	Query(string, ...any) (*sql.Rows, error)
+}
+
+func linkResolver(q queryer) (*vault.LinkResolver, error) {
+	rows, err := q.Query(`SELECT path,title FROM pages`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var pages []vault.LinkPage
+	for rows.Next() {
+		var p vault.LinkPage
+		if err := rows.Scan(&p.Path, &p.Title); err != nil {
+			return nil, err
+		}
+		pages = append(pages, p)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return vault.NewLinkResolver(pages), nil
+}
+
+// Resolve all references after topology changes, and only the edited source
+// for ordinary body edits. Ambiguous wiki titles deliberately have no backlink.
+func resolveLinksTx(tx *sql.Tx, source string) error {
+	query := `SELECT rowid,dst,kind,dst_path FROM links`
+	var args []any
+	if source != "" {
+		query += ` WHERE src=?`
+		args = append(args, source)
+	}
+	rows, err := tx.Query(query, args...)
+	if err != nil {
+		return err
+	}
+	type link struct {
+		id             int64
+		dst, kind, old string
+	}
+	var links []link
+	for rows.Next() {
+		var l link
+		if err := rows.Scan(&l.id, &l.dst, &l.kind, &l.old); err != nil {
+			rows.Close()
+			return err
+		}
+		links = append(links, l)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil || len(links) == 0 {
+		return err
+	}
+	resolver, err := linkResolver(tx)
+	if err != nil {
+		return err
+	}
+	for _, l := range links {
+		var res vault.LinkResolution
+		if l.kind == vault.PageReference {
+			res = resolver.Markdown(l.dst)
+		} else {
+			res = resolver.Wiki(l.dst)
+		}
+		if res.Path != l.old {
+			if _, err := tx.Exec(`UPDATE links SET dst_path=? WHERE rowid=?`, res.Path, l.id); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func (ix *Index) Reindex() error {
-	_, err := ix.db.Exec(`UPDATE links SET dst_path=COALESCE(
-		(SELECT p.path FROM pages p WHERE lower(p.title)=lower(links.dst) LIMIT 1), '')`)
-	return err
+	tx, err := ix.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := resolveLinksTx(tx, ""); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func ftsQuery(q string) string {
@@ -370,8 +475,8 @@ func (ix *Index) Backlinks(rel, title string) ([]LinkRef, error) {
 	rows, err := ix.db.Query(`
 		SELECT DISTINCT p.path, p.title, p.icon
 		FROM links l JOIN pages p ON p.path = l.src
-		WHERE l.src <> ? AND (l.dst_path = ? OR (l.dst_path = '' AND lower(l.dst) = lower(?)))
-		ORDER BY p.title COLLATE NOCASE`, rel, rel, title)
+		WHERE l.src <> ? AND l.dst_path = ?
+		ORDER BY p.title COLLATE NOCASE, p.path`, rel, rel)
 	if err != nil {
 		return nil, err
 	}
@@ -387,29 +492,19 @@ func (ix *Index) Backlinks(rel, title string) ([]LinkRef, error) {
 	return out, rows.Err()
 }
 
-// Resolve maps a wiki-link target or path to a page path.
+// ResolveDetailed never silently picks one of several matching wiki titles.
+func (ix *Index) ResolveDetailed(target string) (vault.LinkResolution, error) {
+	r, err := linkResolver(ix.db)
+	if err != nil {
+		return vault.LinkResolution{}, err
+	}
+	return r.Wiki(target), nil
+}
+
+// Resolve retains the earlier convenience API, but only unique links resolve.
 func (ix *Index) Resolve(target string) (string, bool) {
-	target = strings.TrimSpace(strings.TrimSuffix(target, ".md"))
-	if target == "" {
-		return "", false
-	}
-	var p string
-	if err := ix.db.QueryRow(`SELECT path FROM pages WHERE path=? OR path=? LIMIT 1`,
-		target, target+".md").Scan(&p); err == nil {
-		return p, true
-	}
-	if err := ix.db.QueryRow(`SELECT path FROM pages WHERE lower(title)=lower(?) ORDER BY updated DESC LIMIT 1`,
-		target).Scan(&p); err == nil {
-		return p, true
-	}
-	// Fall back to the file name portion of a path-style link.
-	if i := strings.LastIndex(target, "/"); i >= 0 {
-		if err := ix.db.QueryRow(`SELECT path FROM pages WHERE lower(title)=lower(?) ORDER BY updated DESC LIMIT 1`,
-			target[i+1:]+".md").Scan(&p); err == nil {
-			return p, true
-		}
-	}
-	return "", false
+	res, err := ix.ResolveDetailed(target)
+	return res.Path, err == nil && res.Status == "resolved"
 }
 
 // Icons returns page path -> emoji for pages that have one.

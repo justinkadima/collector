@@ -725,12 +725,18 @@ func (v *Vault) Abs(rel string) (string, error) {
 // FilePath validates a vault-relative path and returns the absolute path of an
 // existing file (used to serve images and attachments).
 func (v *Vault) FilePath(rel string) (string, error) {
-	abs, err := v.Abs(rel)
+	_, clean, err := v.resolve(rel)
+	if err != nil || clean == "" {
+		return "", ErrInvalid
+	}
+	abs, st, err := checkedPath(v.root, clean, false)
+	if os.IsNotExist(err) {
+		return "", ErrNotFound
+	}
 	if err != nil {
 		return "", err
 	}
-	st, err := os.Stat(abs)
-	if err != nil || st.IsDir() {
+	if !st.Mode().IsRegular() {
 		return "", ErrNotFound
 	}
 	return abs, nil

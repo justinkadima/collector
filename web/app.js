@@ -18,6 +18,7 @@ import { initEvents, askEvent, insertBlock, editTitle } from "./events.js";
 import { initCalendar, toggleCalendar, refreshCalendar } from "./calendar.js";
 import { autoResize, caretCoords } from "./editor.js";
 import { BodyHistory, typingGroup } from "./history.js";
+import { LinkResolver, resolveRelative } from "./links.js";
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
@@ -46,7 +47,7 @@ const state = {
   recentPages: [],
   recentWorkspaces: [],
   sidebarWidth: 264,
-  knownTitles: new Map(),
+  linkResolver: new LinkResolver(),
   pageCount: 0,
   openSeq: 0,
   db: null,
@@ -121,19 +122,15 @@ function joinPath(dir, rel) {
   if (!dir) return rel;
   return dir + "/" + rel;
 }
-function resolveRel(baseDir, target) {
-  const parts = baseDir ? baseDir.split("/") : [];
-  const t = String(target).replace(/^\.\//, "");
-  for (const seg of t.split("/")) {
-    if (seg === "..") parts.pop();
-    else if (seg && seg !== ".") parts.push(seg);
-  }
-  return parts.join("/");
-}
 function mdCtx() {
+  const source = state.page?.path || "";
   return {
-    hasTitle: (t) => state.knownTitles.has(t.trim().toLowerCase()),
-    fileUrl: (rel) => fileUrl(resolveRel(dirOf(state.page?.path || ""), rel)),
+    wikiStatus: (t) => state.linkResolver.wiki(t).status,
+    relativeStatus: (raw) => state.linkResolver.markdown(resolveRelative(source, raw)).status,
+    fileUrl: (raw) => {
+      const rel = resolveRelative(source, raw);
+      return rel ? fileUrl(rel) : "";
+    },
   };
 }
 
@@ -392,23 +389,24 @@ function saveExpanded() {
 }
 
 function indexTitles() {
-  state.knownTitles = new Map();
-  const add = (key, path) => {
-    const k = key.trim().toLowerCase();
-    if (k && !state.knownTitles.has(k)) state.knownTitles.set(k, path);
-  };
+  const pages = [];
   const walk = (nodes) => {
     for (const n of nodes || []) {
       if (n.dir) walk(n.children);
-      else {
-        add(n.name, n.path);
-        add(n.path, n.path);
-        add(n.path.replace(/\.md$/i, ""), n.path);
-        add(n.name + ".md", n.path);
-      }
+      else pages.push({path:n.path,title:n.name});
     }
   };
   walk(state.tree?.children);
+  state.linkResolver = new LinkResolver(pages);
+  // Update links without replacing the active block editor or its caret.
+  for (const a of $$("[data-wiki], [data-md]", el.preview)) {
+    const wiki = a.hasAttribute("data-wiki");
+    const res = wiki ? state.linkResolver.wiki(a.dataset.wiki) :
+      state.linkResolver.markdown(resolveRelative(state.page?.path || "", a.dataset.md));
+    for (const status of ["ambiguous","missing","invalid"]) a.classList.toggle(status, res.status===status);
+    if (wiki) a.title = res.status === "ambiguous" ? `Multiple pages named “${a.dataset.wiki}”; choose a target` :
+      res.status === "resolved" ? `Open “${a.dataset.wiki}”` : `Unresolved link “${a.dataset.wiki}”`;
+  }
 }
 
 async function refreshTree(rerender = false) {
@@ -1449,6 +1447,13 @@ function bindEditor() {
     hideColGrip();
   }, { passive: true });
 
+  el.preview.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && e.target.closest?.("[data-wiki], [data-md]")) {
+      e.preventDefault();
+      e.target.click();
+    }
+  });
+
   el.preview.addEventListener("click", async (e) => {
     const codeBtn = e.target.closest(".md-code-copy, .md-code-lang");
     if (codeBtn) {
@@ -1460,7 +1465,9 @@ function bindEditor() {
     const fileCard = e.target.closest("[data-file]");
     if (fileCard) {
       e.preventDefault();
-      openVaultFile(resolveRel(dirOf(state.page?.path || ""), fileCard.dataset.file));
+      const target = resolveRelative(state.page?.path || "", fileCard.dataset.file);
+      if (target) openVaultFile(target);
+      else toast("Invalid local attachment path", "error");
       return;
     }
     const check = e.target.closest('input[type="checkbox"][data-task]');
@@ -1481,8 +1488,9 @@ function bindEditor() {
     const md = e.target.closest("[data-md]");
     if (md) {
       e.preventDefault();
-      const target = resolveRel(dirOf(state.page?.path || ""), md.dataset.md);
-      openPage(target);
+      const target = resolveRelative(state.page?.path || "", md.dataset.md);
+      if (target) openPage(target);
+      else toast("Invalid local page path", "error");
       return;
     }
     const ext = e.target.closest("[data-external]");
@@ -1508,21 +1516,101 @@ function markDirtyAndSave() {
   scheduleSave();
 }
 
-function openWiki(target) {
-  const t = String(target).trim();
-  const path =
-    state.knownTitles.get(t.toLowerCase()) ||
-    state.knownTitles.get(t.slice(t.lastIndexOf("/") + 1).toLowerCase());
-  if (path) {
-    openPage(path);
-    return;
+async function openWiki(target) {
+  const workspace = state.workspace, epoch = state.pageEpoch;
+  try {
+    const res = await api("/api/resolve?target=" + encodeURIComponent(target));
+    if (state.workspace !== workspace || state.pageEpoch !== epoch || res.workspace !== workspace) return;
+    if (res.found) return openPage(res.path);
+    if (res.status === "ambiguous") {
+      showLinkChoices(target, res.candidates || [], workspace);
+    } else toast(res.status === "invalid" ? "Invalid wiki path" : `No page named “${target}”`, "error");
+  } catch (err) { toast(err.message, "error"); }
+}
+
+function linkDialog(title, description) {
+  const modal = document.createElement("dialog");
+  modal.className = "trash-dialog palette link-diagnostics";
+  modal.setAttribute("aria-label", title);
+  modal.innerHTML = `<header class="trash-head"><div><h2></h2><p></p></div><button class="btn-ghost" data-close>Close</button></header>
+    <div class="trash-list"></div><div class="trash-status" role="status" aria-live="polite"></div>`;
+  $("h2",modal).textContent = title;
+  $("p",modal).textContent = description;
+  const close = $("[data-close]",modal);
+  close.onclick = () => modal.close();
+  modal.addEventListener("close",() => modal.remove(),{once:true});
+  document.body.appendChild(modal);
+  modal.showModal();
+  close.focus();
+  return modal;
+}
+
+function candidateButtons(container, candidates, modal, workspace) {
+  for (const candidate of candidates || []) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "btn-ghost link-candidate";
+    b.textContent = candidate.path;
+    b.setAttribute("aria-label", "Open " + candidate.path);
+    b.onclick = () => {
+      if (workspace !== state.workspace) return;
+      modal.close();
+      openPage(candidate.path);
+    };
+    container.append(b);
   }
-  api("/api/resolve?target=" + encodeURIComponent(target))
-    .then((res) => {
-      if (res.found) openPage(res.path);
-      else toast(`No page named “${target}”`, "error");
-    })
-    .catch((err) => toast(err.message, "error"));
+}
+
+function showLinkChoices(target, candidates, workspace) {
+  const modal = linkDialog("Choose a page", `“${target}” matches several pages. Choose the intended path; the link itself is unchanged.`);
+  candidateButtons($(".trash-list", modal), candidates, modal, workspace);
+}
+
+async function openLinkDiagnostics() {
+  if (!state.workspace || !(await flushPendingSave())) return;
+  const workspace = state.workspace;
+  const modal = linkDialog("Link diagnostics", "Scan saved Markdown for missing, ambiguous or invalid local references. External URLs are not checked.");
+  const list = $(".trash-list", modal);
+  const status = $(".trash-status", modal);
+  status.textContent = "Scanning workspace…";
+  try {
+    const data = await api("/api/link-diagnostics");
+    if (!modal.open || state.workspace !== workspace || data.workspace !== workspace) return;
+    status.textContent = data.diagnostics.length
+      ? `${data.diagnostics.length} local reference${data.diagnostics.length === 1 ? "" : "s"} need attention.`
+      : "No unresolved local references.";
+    for (const issue of data.diagnostics) {
+      const row = document.createElement("div");
+      row.className = "trash-row diagnostic-row";
+      const detail = document.createElement("div");
+      detail.className = "trash-detail";
+      const title = document.createElement("div");
+      title.className = "trash-path";
+      title.textContent = issue.target;
+      const subtitle = document.createElement("div");
+      subtitle.className = "trash-time";
+      subtitle.textContent = `${issue.status} · ${issue.kind} · ${issue.source}:${issue.line}`;
+      detail.append(title,subtitle);
+      if (issue.candidates?.length) {
+        const candidates = document.createElement("div");
+        candidates.className = "diagnostic-candidates";
+        candidateButtons(candidates,issue.candidates,modal,workspace);
+        detail.append(candidates);
+      }
+      const open = document.createElement("button");
+      open.type = "button";
+      open.className = "btn-primary";
+      open.textContent = "Open source";
+      open.setAttribute("aria-label",`Open source ${issue.source} line ${issue.line}`);
+      open.onclick = () => {
+        if (state.workspace !== workspace) return;
+        modal.close();
+        openPage(issue.source,{line:issue.line-1});
+      };
+      row.append(detail,open);
+      list.append(row);
+    }
+  } catch (err) { status.textContent = err.message; }
 }
 
 /** Keys that belong to the slash menu and the link picker, while they are open. */
@@ -2003,9 +2091,14 @@ async function dropFiles(files, target) {
 // The renderer normally points media at /files?…; an export has to carry its
 // own bytes, so it hands the server vault-relative paths to inline instead.
 function exportCtx() {
+  const source = state.page?.path || "";
   return {
-    hasTitle: (t) => state.knownTitles.has(t.trim().toLowerCase()),
-    fileUrl: (rel) => "collector-asset:" + resolveRel(dirOf(state.page?.path || ""), rel),
+    wikiStatus: (t) => state.linkResolver.wiki(t).status,
+    relativeStatus: (raw) => state.linkResolver.markdown(resolveRelative(source, raw)).status,
+    fileUrl: (raw) => {
+      const rel = resolveRelative(source, raw);
+      return rel ? "collector-asset:" + rel.split("/").map(encodeURIComponent).join("/") : "";
+    },
   };
 }
 
@@ -2263,7 +2356,7 @@ function applyLinker(item) {
   const end = Math.max(caret, linker.start);
   closeLinker();
   ta.focus();
-  ta.setRangeText(`[[${item.title || baseName(item.path)}]]`, linker.start, end, "end");
+  ta.setRangeText(state.linkResolver.linkFor(item.path, item.title || baseName(item.path)), linker.start, end, "end");
   ta.dispatchEvent(new Event("input", { bubbles: true }));
 }
 
@@ -2583,6 +2676,7 @@ function openWorkspaceMenu(x, y) {
     { label: "Open another folder…", icon: "folder-open", action: pickFolder },
     { label: "Reveal in Finder", icon: "external", action: () => reveal("") },
     { label: "Trash…", icon: "trash", action: openTrash },
+    { label: "Link diagnostics…", icon: "link", action: openLinkDiagnostics },
     "-",
     { label: state.theme === "dark" ? "Light mode" : "Dark mode", icon: state.theme === "dark" ? "sun" : "moon", action: toggleTheme },
     { label: "New page", icon: "plus", hint: "⌘N", action: () => createPage() },
@@ -2765,7 +2859,7 @@ function reveal(path) {
 }
 
 async function copyLink(path) {
-  const text = `[[${titleOf(path)}]]`;
+  const text = state.linkResolver.linkFor(path,titleOf(path));
   try {
     await navigator.clipboard.writeText(text);
     toast("Copied " + text);

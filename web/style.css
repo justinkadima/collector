@@ -3133,3 +3133,10 @@ body.is-db .page-meta {
 .trash-status { padding: 8px 20px 14px; color: var(--text-soft); font-size: 13px; min-height: 1em; }
 .menu-item:disabled { opacity: .45; cursor: default; }
 .menu-item:disabled:hover { background: transparent; }
+
+.md a.wikilink.ambiguous { color: var(--text); border-bottom: 1px dashed #c68a20; }
+.md a.wikilink.invalid, .md a.internal-link.invalid, .md a.internal-link.missing, .missing-attachment {
+  color: var(--text-soft); border-bottom: 1px dashed var(--border-strong);
+}
+.link-candidate { display: block; text-align: left; width: 100%; overflow-wrap: anywhere; }
+.diagnostic-candidates { margin-top: 6px; border-left: 2px solid var(--border); padding-left: 6px; }

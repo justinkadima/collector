@@ -2,6 +2,8 @@
 // Everything is escaped; raw HTML in notes is shown as text (safer, and keeps
 // files portable).
 
+import { inlineLinks, decodeDestination, externalReference, unescapeDestination } from "./links.js";
+
 const CALLOUTS = {
   note: ["ℹ️", "Note"],
   info: ["ℹ️", "Info"],
@@ -26,7 +28,8 @@ const FILE_ICON =
 const esc = (s) =>
   String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
-const isExternal = (u) => /^(https?:|mailto:|tel:)/i.test(u);
+const allowedExternal = (u) => /^(https?:|mailto:|tel:|\/\/)/i.test(u);
+const remoteURL = (u) => u.startsWith("//") ? "https:" + u : u;
 
 // A markdown image link is the storage format for every attachment; the
 // extension decides how it renders.
@@ -53,57 +56,44 @@ function inline(raw, ctx, st) {
   };
 
   let s = String(raw).replace(/`([^`\n]+)`/g, (_, code) => hold(`<code>${esc(code)}</code>`));
-  s = esc(s);
-
-  // images, video, audio — one syntax, three renderings
-  s = s.replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+\S+)?\)/g, (_, alt, src) => {
-    const url = isExternal(src) ? src : fileUrl(src.replace(/^\.\//, ""), ctx);
-    const tag = mediaTag(src);
-    if (tag === "video") {
-      return hold(
-        `<video class="md-media" src="${esc(url)}" controls preload="metadata" playsinline data-raw="${src}"></video>`
-      );
+  let cursor = 0;
+  let rendered = "";
+  for (const link of inlineLinks(s)) {
+    rendered += s.slice(cursor, link.start);
+    cursor = link.end;
+    const { kind, target, label } = link;
+    if (kind === "wiki") {
+      const status = typeof ctx.wikiStatus === "function" ? ctx.wikiStatus(target) :
+        typeof ctx.hasTitle === "function" && !ctx.hasTitle(target) ? "missing" : "resolved";
+      const title = status === "ambiguous" ? `Multiple pages named “${target}”; choose a target` :
+        status === "resolved" ? `Open “${target}”` : `Unresolved link “${target}”`;
+      rendered += hold(`<a class="wikilink${status === "resolved" ? "" : " " + status}" data-wiki="${esc(target)}" role="link" tabindex="0" title="${esc(title)}">${esc(label)}</a>`);
+      continue;
     }
-    if (tag === "audio") {
-      return hold(
-        `<audio class="md-media md-audio" src="${esc(url)}" controls preload="metadata" data-raw="${src}"></audio>`
-      );
+    if (kind === "image") {
+      rendered += hold(mediaMarkup(label, target, ctx));
+      continue;
     }
-    if (!isExternal(src) && !IMAGE_RE.test(src)) {
-      // An attachment that isn't media: a file card, not a broken image.
-      const name = src.split("/").pop() || alt || "file";
-      const ext = src.includes(".") ? src.split(".").pop().toUpperCase() : "FILE";
-      return hold(
-        `<a class="md-file" href="${esc(url)}" download="${esc(name)}" data-file="${esc(src)}">` +
-          `<span class="md-file-ico">${FILE_ICON}</span>` +
-          `<span class="md-file-body"><span class="md-file-name">${esc(alt || name)}</span>` +
-          `<span class="md-file-meta">${esc(ext)}</span></span></a>`
-      );
+    const rawTarget = unescapeDestination(target);
+    const text = esc(label || target);
+    if (allowedExternal(rawTarget)) {
+      rendered += hold(`<a data-external href="${esc(remoteURL(rawTarget))}" rel="noreferrer">${text}</a>`);
+    } else if (externalReference(rawTarget)) {
+      // A fragment or unsupported external scheme is not a local reference.
+      rendered += hold(`<span title="${esc(rawTarget)}">${text}</span>`);
+    } else {
+      const path = decodeDestination(target);
+      if (path && /\.md$/i.test(path)) {
+        const status = ctx.relativeStatus?.(target) || "resolved";
+        rendered += hold(`<a data-md="${esc(target)}" role="link" tabindex="0" class="internal-link${status === "resolved" ? "" : " " + status}">${text}</a>`);
+      } else {
+        const url = fileUrl(target, ctx);
+        rendered += hold(url ? `<a data-file="${esc(target)}" href="${esc(url)}" class="internal-link">${text}</a>` :
+          `<span class="missing-attachment" title="Invalid local path">${text}</span>`);
+      }
     }
-    return hold(`<img src="${esc(url)}" alt="${alt}" loading="lazy" data-raw="${src}">`);
-  });
-
-  // links
-  s = s.replace(/\[([^\]\n]*)\]\(([^)\s]+)(?:\s+\S+)?\)/g, (_, text, href) => {
-    const label = text || href;
-    if (isExternal(href)) {
-      return hold(`<a data-external href="${esc(href)}" rel="noreferrer">${label}</a>`);
-    }
-    const clean = href.replace(/^\.\//, "");
-    if (/\.md(?:#.*)?$/i.test(clean)) {
-      return hold(`<a data-md="${esc(clean)}" class="internal-link">${label}</a>`);
-    }
-    return hold(`<a data-wiki="${esc(clean)}" class="wikilink">${label}</a>`);
-  });
-
-  // wiki links
-  s = s.replace(/\[\[([^\[\]|#\n]+)(?:#[^\[\]|\n]+)?(?:\|([^\[\]\n]+))?\]\]/g, (_, target, alias) => {
-    const t = target.trim();
-    const known = typeof ctx.hasTitle === "function" ? ctx.hasTitle(t) : true;
-    const cls = known ? "wikilink" : "wikilink missing";
-    const title = known ? `Open “${t}”` : `“${t}” has no page yet`;
-    return hold(`<a class="${cls}" data-wiki="${esc(t)}" title="${esc(title)}">${esc(alias || t)}</a>`);
-  });
+  }
+  s = esc(rendered + s.slice(cursor));
 
   // emphasis
   s = s
@@ -345,29 +335,24 @@ function highlight(code, langRaw) {
   return parts.join("");
 }
 
-/** The html for one attachment block (image, video, audio or file card). */
-function mediaBlock(alt, src, ctx, at = "") {
-  const url = isExternal(src) ? src : fileUrl(src.replace(/^\.\//, ""), ctx);
-  const tag = mediaTag(src);
-  if (tag === "video") {
-    return `<div class="md-media-block"${at}><video class="md-media" src="${esc(url)}" controls preload="metadata" playsinline data-raw="${esc(
-      src
-    )}"></video></div>`;
+/** An attachment has the same destination rules inline and as a block. */
+function mediaMarkup(alt, src, ctx, at = "", block = false) {
+  const raw = unescapeDestination(src);
+  const remote = /^(https?:|\/\/)/i.test(raw);
+  const url = remote ? remoteURL(raw) : externalReference(raw) ? "" : fileUrl(src, ctx);
+  if (!url) return `<span class="missing-attachment"${at} title="Invalid local attachment">${esc(alt || src)}</span>`;
+  const decoded = remote ? raw.split(/[?#]/, 1)[0] : decodeDestination(src) || raw;
+  const tag = mediaTag(decoded);
+  if (tag === "video" || tag === "audio") {
+    const markup = `<${tag} class="md-media${tag === "audio" ? " md-audio" : ""}" src="${esc(url)}" controls preload="metadata"${tag === "video" ? " playsinline" : ""} data-raw="${esc(src)}"></${tag}>`;
+    return block ? `<div class="md-media-block"${at}>${markup}</div>` : markup;
   }
-  if (tag === "audio") {
-    return `<div class="md-media-block"${at}><audio class="md-media md-audio" src="${esc(url)}" controls preload="metadata" data-raw="${esc(
-      src
-    )}"></audio></div>`;
-  }
-  if (!isExternal(src) && !IMAGE_RE.test(src)) {
-    const name = src.split("/").pop() || alt || "file";
+  if (!remote && !IMAGE_RE.test(decoded)) {
+    const name = decoded.split("/").pop() || alt || "file";
     const ext = name.includes(".") ? name.split(".").pop().toUpperCase() : "FILE";
-    return (
-      `<a class="md-file" href="${esc(url)}" data-file="${esc(src)}"${at}>` +
-      `<span class="md-file-ico">${FILE_ICON}</span>` +
-      `<span class="md-file-body"><span class="md-file-name">${esc(alt || name)}</span>` +
-      `<span class="md-file-meta">${esc(ext)}</span></span></a>`
-    );
+    return `<a class="md-file" href="${esc(url)}" data-file="${esc(src)}"${at}>` +
+      `<span class="md-file-ico">${FILE_ICON}</span><span class="md-file-body">` +
+      `<span class="md-file-name">${esc(alt || name)}</span><span class="md-file-meta">${esc(ext)}</span></span></a>`;
   }
   return `<img src="${esc(url)}" alt="${esc(alt)}" loading="lazy" data-raw="${esc(src)}"${at}>`;
 }
@@ -603,9 +588,10 @@ export function renderMarkdown(src, ctx = {}) {
 
     // A line that is only an attachment link is its own block, like Notion's
     // image/video/file blocks — no paragraph wrapper, no stray line breaks.
-    const soleMedia = line.match(/^\s*!\[([^\]]*)\]\(([^)\s]+)(?:\s+\S+)?\)\s*$/);
-    if (soleMedia) {
-      out += mediaBlock(soleMedia[1], soleMedia[2], ctx, at("media", i, i + 1));
+    const trimmed = line.trim();
+    const soleMedia = trimmed.startsWith("![") && inlineLinks(trimmed)[0];
+    if (soleMedia?.kind === "image" && soleMedia.start === 0 && soleMedia.end === trimmed.length) {
+      out += mediaMarkup(soleMedia.label, soleMedia.target, ctx, at("media", i, i + 1), true);
       i++;
       continue;
     }

@@ -107,7 +107,6 @@ func (s *Server) handleSavePage(w http.ResponseWriter, r *http.Request) {
 			_ = ix.Remove(old)
 		}
 		_ = ix.Upsert(p)
-		_ = ix.Reindex()
 	}
 	if old != p.Path {
 		if v.SyncDBSource(old, p.Path) {
@@ -223,7 +222,6 @@ func (s *Server) handleRename(w http.ResponseWriter, r *http.Request) {
 		} else {
 			_ = ix.Remove(rel)
 			_ = ix.Upsert(p)
-			_ = ix.Reindex()
 		}
 	}
 	if !isDir {
@@ -300,7 +298,6 @@ func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
 			s.reindexAll(v, ix)
 		} else {
 			_ = ix.Remove(rel)
-			_ = ix.Reindex()
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "isDir": isDir})
@@ -460,17 +457,35 @@ func (s *Server) handleBacklinks(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleResolve(w http.ResponseWriter, r *http.Request) {
 	target := r.URL.Query().Get("target")
 	s.mu.RLock()
-	ix := s.idx
+	v := s.v
 	s.mu.RUnlock()
-	if ix == nil {
-		writeJSON(w, http.StatusOK, map[string]any{"found": false})
+	if v == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"found": false, "status": "missing"})
 		return
 	}
-	if p, ok := ix.Resolve(target); ok {
-		writeJSON(w, http.StatusOK, map[string]any{"found": true, "path": p})
+	pages, err := v.LinkPages()
+	if err != nil {
+		writeErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"found": false})
+	res := vault.NewLinkResolver(pages).Wiki(target)
+	writeJSON(w, http.StatusOK, map[string]any{"found": res.Status == "resolved", "path": res.Path, "status": res.Status, "candidates": res.Candidates, "workspace": v.Root()})
+}
+
+func (s *Server) handleLinkDiagnostics(w http.ResponseWriter, r *http.Request) {
+	s.mu.RLock()
+	v := s.v
+	s.mu.RUnlock()
+	if v == nil {
+		writeErr(w, vault.ErrNotFound)
+		return
+	}
+	issues, err := v.Diagnostics()
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"workspace": v.Root(), "diagnostics": issues})
 }
 
 func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {

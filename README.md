@@ -170,13 +170,24 @@ file. Never remove the whole `.collector/` folder to rebuild search.
   including frontmatter, not only its modification time. A stale revision or
   missing file is a conflict; newer edits stay in the editor instead of being
   overwritten or silently recreating a moved or deleted file.
-- `[[Wiki links]]` resolve by path or by name, and every page shows its
-  backlinks. `⌘`-click or plain click opens them in place.
+- `[[Wiki links]]` resolve by unique page name or by vault-qualified path,
+  and every page shows its backlinks. Duplicate titles are marked ambiguous
+  and clicking one offers the actual candidate paths instead of choosing
+  silently. Use `[[Folder/Page.md|Page]]` or `[[./Page.md|Page]]` for an
+  explicit root path.
+- **Link diagnostics…** in the workspace menu scans saved Markdown for
+  missing, ambiguous and invalid local references; open the source or a
+  candidate from the result. Relative Markdown links are actual page-relative
+  paths, not implicit wiki titles. Use `[[Page]]` for title lookup. The scan
+  excludes external URLs and code examples, recognizes encoded or escaped
+  spaces, Unicode and literal percent names, and refuses unsafe paths or
+  symlink targets. It never edits a note.
 - Typing `[[` opens a page browser at the caret: every
   page listed by icon and title, most recent first, with its folder on the right.
   Keep typing to filter (prefix, substring, then subsequence — `[[sprn` finds
   "Sprint notes"), `↑`/`↓`/`Tab` to move, `Enter` or a click to insert
-  `[[Page title]]`, `Esc` to back out and leave the `[[` alone. `/link` opens the
+  `[[Page title]]` (or a qualified target when titles collide), `Esc` to back
+  out and leave the `[[` alone. `/link` opens the
   same picker.
 - `⌘P` searches everything (SQLite FTS5) with highlighted snippets, or creates a
   page when nothing matches.

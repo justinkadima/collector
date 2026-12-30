@@ -129,6 +129,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /api/recent", auth(s.handleRecent))
 	mux.HandleFunc("GET /api/backlinks", auth(s.handleBacklinks))
 	mux.HandleFunc("GET /api/resolve", auth(s.handleResolve))
+	mux.HandleFunc("GET /api/link-diagnostics", auth(s.handleLinkDiagnostics))
 	mux.HandleFunc("GET /api/events", auth(s.handleEvents))
 	mux.HandleFunc("GET /api/config", auth(s.handleGetConfig))
 	mux.HandleFunc("POST /api/config", auth(s.handleSetConfig))
@@ -457,9 +458,6 @@ func (s *Server) applyExternalChanges(v *vault.Vault, rels []string) {
 			}
 			changed = append(changed, rel)
 		}
-	}
-	if len(changed) > 0 {
-		_ = ix.Reindex()
 	}
 	s.mu.Unlock()
 

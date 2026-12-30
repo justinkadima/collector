@@ -1,12 +1,13 @@
 diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
-index efc721d..57808bb 100644
 --- a/.github/workflows/ci.yml
 +++ b/.github/workflows/ci.yml
-@@ -53,0 +54,3 @@ jobs:
-+      - name: Page history unit tests
-+        run: node scripts/test-history.mjs
+@@ -53,0 +54,5 @@ jobs:
++      - name: Page history and link unit tests
++        run: |
++          node scripts/test-history.mjs
++          node scripts/test-links.mjs
 +
-@@ -98,0 +102,4 @@ jobs:
+@@ -98,0 +104,4 @@ jobs:
 +      - name: Native vault, index, MCP and HTTP tests
 +        if: runner.os != 'Linux'
 +        run: go test ./internal/vault ./internal/index ./internal/mcpsrv ./internal/server
