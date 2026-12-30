@@ -2,7 +2,7 @@
 status: backlog
 milestone: 0.8
 priority: P0
-rank: 3
+rank: 4
 id: R02
 depends: R01
 ---

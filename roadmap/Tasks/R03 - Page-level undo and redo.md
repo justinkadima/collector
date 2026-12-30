@@ -1,8 +1,8 @@
 ---
-status: backlog
+status: ready
 milestone: 0.8
 priority: P0
-rank: 4
+rank: 5
 id: R03
 depends: BASE
 ---

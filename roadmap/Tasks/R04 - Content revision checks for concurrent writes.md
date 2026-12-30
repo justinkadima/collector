@@ -1,8 +1,8 @@
 ---
-status: backlog
+status: ready
 milestone: 0.8
 priority: P0
-rank: 5
+rank: 3
 id: R04
 depends: BASE
 ---
@@ -16,4 +16,4 @@ depends: BASE
 
 ## Evidence
 
-Pending implementation and verification.
+Baseline evidence (2026-12-30): TestUpdateHonoursModTime failed 4 of 10 isolated runs on the unchanged pre-R01 code because consecutive writes shared a millisecond mtime. The legacy timestamp test now uses a genuinely distinct stamp rather than relying on timing; R04 must add the real same-millisecond content-revision regression and fix the underlying limitation. Prioritize this before broader editing features.

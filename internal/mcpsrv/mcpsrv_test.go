@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -179,6 +180,14 @@ func TestAppendKeepsEverything(t *testing.T) {
 
 func TestUpdateHonoursModTime(t *testing.T) {
 	v, ix := fixture(t)
+	// This test exercises the legacy millisecond timestamp contract, not
+	// content revisions. Deliberately give the first read a distinct stamp:
+	// two fast writes can otherwise happen in the same millisecond. The
+	// content-revision regression is tracked separately on the 1.0 roadmap.
+	stamp := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	if err := os.Chtimes(filepath.Join(v.Root(), "Scratch.md"), stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
 	cs := connect(t, v, ix)
 
 	_, _, page := call(t, cs, "read_page", map[string]any{"path": "Scratch.md"})

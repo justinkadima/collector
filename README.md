@@ -20,8 +20,9 @@ you delete the app, your notes are still there, unchanged.
   sidecar metadata, nothing to export.
 - **A single Go binary.** No account, no server of ours, no telemetry, and no
   build step in front of the UI.
-- **The index is disposable.** Search lives in SQLite under `.collector/`;
-  delete that folder and it is rebuilt by walking yours.
+- **The index is disposable.** Search lives in SQLite under `.collector/index.db`.
+  Rebuild it with `collector reindex -w /path/to/vault`; never delete the whole
+  `.collector/` directory, because it also holds your trash.
 
 ## Road to 1.0
 
@@ -90,13 +91,32 @@ the tile.
   `created` and `updated` are added on first write and maintained afterwards.
   Strip everything between the fences and the page is plain markdown again.
 - **Index is disposable.** Search, backlinks and the page list come from
-  `<vault>/.collector/index.db` (SQLite + FTS5). Delete that folder and everything is
-  rebuilt by walking the vault. Nothing is lost.
+  `<vault>/.collector/index.db` (SQLite + FTS5). Rebuild the index, not the
+  metadata directory. The `.collector/trash/` directory contains your deleted
+  files and is not a disposable cache.
 - **Delete is a move, not an unlink.** Removed pages and folders go to
   `<vault>/.collector/trash/<timestamp>/`.
 - **Attachments are ordinary files** in `<vault>/attachments/`, referenced by a
   page-relative markdown link. The app copies a file in once and never again;
   delete the link and the file is still yours to keep or delete.
+
+## Safe index maintenance
+
+Close Collector and any MCP server using the selected vault, then run:
+
+~~~sh
+collector reindex -w /path/to/vault
+~~~
+
+This refreshes the derived search tables in a transaction and reports the number
+of indexed pages. It does not rewrite notes, attachments or trash, or change
+your last-used workspace. The explicit vault path is required.
+
+If the SQLite index itself is corrupt and cannot open, close all processes
+using the vault and move **only** `.collector/index.db`, `index.db-wal`, and
+`index.db-shm` (if present) together to a backup folder outside the vault.
+Then run the command again. Keep the entire trash directory and every other
+file. Never remove the whole `.collector/` folder to rebuild search.
 
 ## What it does
 

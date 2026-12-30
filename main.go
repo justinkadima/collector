@@ -50,6 +50,13 @@ func main() {
 		return
 	}
 
+	if len(os.Args) > 1 && os.Args[1] == "reindex" {
+		if err := runReindex(os.Args[2:]); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+
 	var (
 		workspace = flag.String("w", "", "folder to open (defaults to the last workspace)")
 		port      = flag.Int("port", 0, "port to listen on (0 picks a free one)")
@@ -110,6 +117,28 @@ func main() {
 		_ = openBrowser(url)
 		waitForSignal()
 	}
+}
+
+// runReindex is an explicit offline maintenance command. It never opens the
+// last-used workspace implicitly and never removes vault files.
+func runReindex(args []string) error {
+	flags := flag.NewFlagSet("reindex", flag.ContinueOnError)
+	workspace := flags.String("w", "", "vault folder to reindex (required; close Collector and MCP first)")
+	if err := flags.Parse(args); err != nil {
+		if err == flag.ErrHelp {
+			return nil
+		}
+		return err
+	}
+	if *workspace == "" || flags.NArg() != 0 {
+		return fmt.Errorf("usage: collector reindex -w /path/to/vault (close Collector and MCP first)")
+	}
+	count, err := index.RebuildVault(*workspace)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Rebuilt search index for %d pages. Notes, attachments and trash were not rewritten.\n", count)
+	return nil
 }
 
 // runMCP serves the vault over stdio. stdout is the protocol channel, so
